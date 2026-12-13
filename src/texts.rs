@@ -61,6 +61,10 @@ pub enum T {
     PressKeys,
     Taken,
     CaptureHint,
+    ClearHotkey,
+    DuplicateHotkey,
+    UnavailableHotkey,
+    InvalidHotkey,
     Profiles,
     RememberVolumes,
     NewAppVolume,
@@ -185,7 +189,7 @@ pub enum T {
 
 impl T {
     #[cfg(test)]
-    pub const ALL: [T; 143] = [
+    pub const ALL: [T; 147] = [
         T::NoApps,
         T::Mute,
         T::Unmute,
@@ -214,6 +218,10 @@ impl T {
         T::PressKeys,
         T::Taken,
         T::CaptureHint,
+        T::ClearHotkey,
+        T::DuplicateHotkey,
+        T::UnavailableHotkey,
+        T::InvalidHotkey,
         T::Profiles,
         T::RememberVolumes,
         T::NewAppVolume,
@@ -360,8 +368,22 @@ impl T {
             T::ActNext => ("Следующее", "Next"),
             T::Change => ("Изменить", "Change"),
             T::PressKeys => ("Нажмите сочетание…", "Press keys…"),
-            T::Taken => ("Занято другой программой", "Taken by another app"),
-            T::CaptureHint => ("Esc — отмена, Backspace — убрать", "Esc — cancel, Backspace — remove"),
+            T::Taken => ("Сочетание недоступно", "Shortcut unavailable"),
+            T::CaptureHint => {
+                ("Esc — отмена, Delete или Backspace — сброс", "Esc to cancel, Delete or Backspace to clear")
+            }
+            T::ClearHotkey => ("Сбросить сочетание", "Clear shortcut"),
+            T::DuplicateHotkey => (
+                "Сочетание уже назначено в Kamerton. Выберите другое.",
+                "Already assigned in Kamerton. Choose another shortcut.",
+            ),
+            T::UnavailableHotkey => {
+                ("Windows не разрешила сочетание. Выберите другое.", "Windows rejected this shortcut. Choose another.")
+            }
+            T::InvalidHotkey => (
+                "Нажмите Ctrl или Alt с клавишей либо F1–F24. Esc — отмена.",
+                "Press Ctrl or Alt with a key, or F1–F24. Esc to cancel.",
+            ),
             T::Profiles => ("Профили", "Profiles"),
             T::RememberVolumes => ("Запоминать громкость программ", "Remember app volumes"),
             T::NewAppVolume => ("Громкость новых программ", "Volume for new apps"),
@@ -395,8 +417,8 @@ impl T {
             T::GroupWindow => ("Окно", "Window"),
             T::GroupVolume => ("Громкость", "Volume"),
             T::HotkeysHint => (
-                "Щёлкните поле и нажмите сочетание. Esc — отмена, Backspace — убрать.",
-                "Click a field and press the keys. Esc — cancel, Backspace — clear.",
+                "Щёлкните поле и нажмите сочетание. Esc — отмена, Delete или Backspace — сброс.",
+                "Click a field and press the keys. Esc to cancel, Delete or Backspace to clear.",
             ),
 
             T::OutputDevice => ("Устройство вывода", "Output device"),

@@ -1,7 +1,81 @@
 // Горячие клавиши: сочетание ↔ текст (`Ctrl+Alt+Up`) ↔ (модификаторы, код клавиши Windows), действия.
 // Регистрирует их поток трея (`tray.rs`), записывает страница настроек окна (`flyout.rs`).
 
+use crate::config::Settings;
 use eframe::egui::{Key, Modifiers};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Slot {
+    Global(Action),
+    App(AppAction, String),
+    Device(String),
+    DeviceVol(AppAction, String),
+}
+
+impl Slot {
+    pub fn key(&self) -> String {
+        match self {
+            Self::Global(a) => format!("hotkey.{}", a.key()),
+            Self::App(a, exe) => format!("apphotkey.{}.{}", a.key(), exe),
+            Self::Device(id) => format!("devhotkey.{id}"),
+            Self::DeviceVol(a, id) => format!("devvolkey.{}.{id}", a.key()),
+        }
+    }
+
+    pub fn bindings(s: &Settings) -> impl Iterator<Item = (Self, Combo)> + '_ {
+        s.hotkeys
+            .iter()
+            .map(|(&a, &c)| (Self::Global(a), c))
+            .chain(s.app_hotkeys.iter().map(|((a, exe), &c)| (Self::App(*a, exe.clone()), c)))
+            .chain(s.device_hotkeys.iter().map(|(id, &c)| (Self::Device(id.clone()), c)))
+            .chain(s.device_vol_hotkeys.iter().map(|((a, id), &c)| (Self::DeviceVol(*a, id.clone()), c)))
+    }
+
+    /// Проверяем именно пару Windows: например, Plus и Equals дают один VK.
+    pub fn assign(
+        &self,
+        s: &mut Settings,
+        new: Option<Combo>,
+        register: impl FnOnce(Combo) -> bool,
+    ) -> Result<(), Conflict> {
+        if let Some(c) = new {
+            if Self::bindings(s).any(|(slot, other)| slot != *self && (other.mods(), other.vk()) == (c.mods(), c.vk()))
+            {
+                return Err(Conflict::Duplicate);
+            }
+            if !register(c) {
+                return Err(Conflict::Unavailable);
+            }
+        }
+        fn set<K: Ord>(map: &mut std::collections::BTreeMap<K, Combo>, key: K, new: Option<Combo>) {
+            if let Some(c) = new {
+                map.insert(key, c);
+            } else {
+                map.remove(&key);
+            }
+        }
+        match self {
+            Self::Global(a) => set(&mut s.hotkeys, *a, new),
+            Self::App(a, exe) => set(&mut s.app_hotkeys, (*a, exe.clone()), new),
+            Self::Device(id) => set(&mut s.device_hotkeys, id.clone(), new),
+            Self::DeviceVol(a, id) => set(&mut s.device_vol_hotkeys, (*a, id.clone()), new),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Conflict {
+    Duplicate,
+    Unavailable,
+    Invalid,
+}
+
+#[derive(Default)]
+pub struct Edit {
+    pub pending: Option<(Slot, Option<Combo>)>,
+    pub error: Option<Conflict>,
+}
 
 /// Общие действия.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -68,7 +142,7 @@ impl AppAction {
     }
 }
 
-/// Медиа-клавиши громкости: у них нет `egui::Key`, окно ловит их само (`Content::window_event` → `note_media_key`).
+/// Медиа-клавиши громкости: у них нет `egui::Key`, окно ловит их само.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Media {
     Up,
@@ -101,37 +175,22 @@ impl Media {
     }
 }
 
-/// Последняя медиа-клавиша, нажатая в окне (0 — нет): окно записи сочетания забирает её в `take_media`.
-static MEDIA_PRESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Событие окна → запомнить нажатую медиа-клавишу громкости (`Content::window_event`).
-pub fn note_media_key(event: &anvil_d3d::WindowEvent) {
+pub fn media_key(event: &anvil_d3d::WindowEvent) -> Option<Media> {
     use winit::event::ElementState;
     use winit::keyboard::{KeyCode, PhysicalKey};
-    if let anvil_d3d::WindowEvent::KeyboardInput { event, .. } = event
+    if let anvil_d3d::WindowEvent::KeyboardInput { event, is_synthetic: false, .. } = event
         && event.state == ElementState::Pressed
+        && !event.repeat
         && let PhysicalKey::Code(code) = event.physical_key
     {
-        let media = match code {
+        return Some(match code {
             KeyCode::AudioVolumeUp => Media::Up,
             KeyCode::AudioVolumeDown => Media::Down,
             KeyCode::AudioVolumeMute => Media::Mute,
-            _ => return,
-        };
-        note_media(media);
+            _ => return None,
+        });
     }
-}
-
-/// Запомнить нажатую медиа-клавишу.
-pub fn note_media(m: Media) {
-    let n = Media::ALL.iter().position(|x| *x == m).unwrap_or(0) as u8 + 1;
-    MEDIA_PRESS.store(n, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Забрать запомненную медиа-клавишу.
-pub fn take_media() -> Option<Media> {
-    let n = MEDIA_PRESS.swap(0, std::sync::atomic::Ordering::SeqCst);
-    (n > 0).then(|| Media::ALL[n as usize - 1])
+    None
 }
 
 /// Сочетание клавиш. Медиа-клавиша, если задана, заменяет `key`.
@@ -322,6 +381,36 @@ pub fn next_output<'a>(ids: &[&'a str], current: Option<&str>, forward: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_replacement_preserves_previous_binding() {
+        let mut s = Settings::parse("hotkey.open=Ctrl+O\ndevvolkey.mute.demo=Ctrl+M\n");
+        let slot = Slot::Global(Action::Open);
+        let before = s.hotkeys.clone();
+        assert!(matches!(
+            slot.assign(&mut s, Combo::parse("Ctrl+M"), |_| panic!("duplicate reached Windows")),
+            Err(Conflict::Duplicate)
+        ));
+        assert!(matches!(slot.assign(&mut s, Combo::parse("Ctrl+K"), |_| false), Err(Conflict::Unavailable)));
+        assert_eq!(s.hotkeys, before);
+        assert!(slot.assign(&mut s, Combo::parse("Ctrl+O"), |_| true).is_ok());
+    }
+
+    #[test]
+    fn clear_only_selected_binding_and_reuse_it() {
+        let mut s = Settings::parse(concat!(
+            "hotkey.open=F1\napphotkey.mute.demo.exe=F2\n",
+            "devhotkey.demo=F3\ndevvolkey.louder.demo=F4\n"
+        ));
+        let bindings: Vec<_> = Slot::bindings(&s).collect();
+        assert_eq!(bindings.len(), 4);
+        for (slot, combo) in bindings {
+            assert!(slot.assign(&mut s, None, |_| panic!("clear attempted registration")).is_ok());
+            assert_eq!(Slot::bindings(&s).count(), 3);
+            assert!(Slot::bindings(&s).all(|(other, c)| other != slot && c != combo));
+            assert!(slot.assign(&mut s, Some(combo), |_| true).is_ok());
+        }
+    }
 
     #[test]
     fn parse_and_print() {

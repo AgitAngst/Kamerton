@@ -17,7 +17,7 @@ use eframe::egui::{
 
 use crate::audio::{App, AppKey, Audio, Control, Device, Flow, Roles, Snapshot, Target, model};
 use crate::config::{IconColor, LangPref, Settings, ThemePref, TrayIcon};
-use crate::hotkeys::{Action, AppAction, Combo};
+use crate::hotkeys::{Action, AppAction, Combo, Conflict, Edit, Slot};
 use crate::icons;
 use crate::mark::{self, MarkScene};
 use crate::mark_render;
@@ -218,6 +218,7 @@ pub struct Shared {
     pub settings: Mutex<Settings>,
     /// Зарегистрировалось ли сочетание: ключ — строка из `settings.txt` (`hotkey.louder`, …).
     pub hotkey_free: Mutex<HashMap<String, bool>>,
+    pub hotkey_edit: Mutex<Edit>,
     /// Окно записывает сочетание: трей снимает свои, чтобы нажатие дошло до окна.
     pub capturing: AtomicBool,
     /// Колесо вне открытого окна меняет громкость — копия настройки для хука мыши (без блокировки).
@@ -242,6 +243,7 @@ impl Shared {
             ctx,
             settings: Mutex::new(settings),
             hotkey_free: Mutex::new(HashMap::new()),
+            hotkey_edit: Mutex::default(),
             capturing: AtomicBool::new(false),
             wheel_outside: AtomicBool::new(false),
             ghost: AtomicBool::new(false),
@@ -387,6 +389,8 @@ pub struct Flyout {
     focus_app: Option<String>,
     /// Какое сочетание сейчас записывается.
     capture: Option<Slot>,
+    media_mods: egui::Modifiers,
+    media_press: Option<Option<Combo>>,
     /// Высота страницы настроек по прошлому кадру.
     page_h: f32,
     /// Начало въезда окна; `None` — окно на месте.
@@ -590,6 +594,8 @@ impl Flyout {
             focus_app: None,
             deleting: None,
             capture: None,
+            media_mods: egui::Modifiers::NONE,
+            media_press: None,
             // Пока страница не нарисована ни разу — примерная высота, чтобы не мигнуть крошечным окном.
             page_h: 460.0,
             slide: None,
@@ -976,7 +982,24 @@ impl anvil_d3d::Content for Flyout {
 
     /// Медиа-клавиши громкости egui не отдаёт — запомнить для окна записи сочетания.
     fn window_event(&mut self, event: &anvil_d3d::WindowEvent) {
-        crate::hotkeys::note_media_key(event);
+        match event {
+            anvil_d3d::WindowEvent::ModifiersChanged(m) => {
+                self.media_mods.ctrl = m.state().control_key();
+                self.media_mods.alt = m.state().alt_key();
+                self.media_mods.shift = m.state().shift_key();
+            }
+            anvil_d3d::WindowEvent::Focused(false) => {
+                self.media_mods = egui::Modifiers::NONE;
+                self.stop_capture();
+            }
+            _ if self.capture.is_some() && self.media_press.is_none() => {
+                if let Some(media) = crate::hotkeys::media_key(event) {
+                    self.media_press = Some(Combo::from_media(media, self.media_mods));
+                    self.shared.request_repaint();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn after_present(&mut self) {
@@ -1254,29 +1277,6 @@ enum SettingsTab {
     Hidden,
 }
 
-/// Поле сочетания: общее действие или действие программы.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Slot {
-    Global(Action),
-    App(AppAction, String),
-    /// Сочетание устройства (id) — сделать его основным.
-    Device(String),
-    /// Громкость устройства вывода (id): «Громче», «Тише», «Без звука».
-    DeviceVol(AppAction, String),
-}
-
-impl Slot {
-    /// Ключ в `settings.txt` — он же ключ состояния регистрации.
-    fn key(&self) -> String {
-        match self {
-            Slot::Global(a) => format!("hotkey.{}", a.key()),
-            Slot::App(a, exe) => format!("apphotkey.{}.{}", a.key(), exe),
-            Slot::Device(id) => format!("devhotkey.{id}"),
-            Slot::DeviceVol(a, id) => format!("devvolkey.{}.{id}", a.key()),
-        }
-    }
-}
-
 fn action_text(a: Action) -> &'static str {
     match a {
         Action::Open => T::ActOpen.get(),
@@ -1321,6 +1321,8 @@ impl Flyout {
     }
 
     fn stop_capture(&mut self) {
+        self.media_press = None;
+        self.shared.hotkey_edit.lock().unwrap().error = None;
         if self.capture.take().is_some() {
             self.shared.capturing.store(false, Ordering::SeqCst);
             crate::tray::reload_hotkeys();
@@ -1328,9 +1330,15 @@ impl Flyout {
     }
 
     fn start_capture(&mut self, slot: Slot) {
-        self.capture = Some(slot);
-        self.shared.capturing.store(true, Ordering::SeqCst);
-        crate::tray::reload_hotkeys();
+        let mut edit = self.shared.hotkey_edit.lock().unwrap();
+        if edit.pending.is_none() {
+            edit.error = None;
+            self.media_press = None;
+            self.capture = Some(slot);
+            if !self.shared.capturing.swap(true, Ordering::SeqCst) {
+                crate::tray::reload_hotkeys();
+            }
+        }
     }
 
     /// Нажатие во время записи: Esc — отмена, Backspace — убрать, годное сочетание — записать.
@@ -1338,75 +1346,60 @@ impl Flyout {
         let Some(slot) = self.capture.clone() else { return };
         let press = ui.input(|i| {
             i.events.iter().find_map(|e| match e {
-                Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
                 _ => None,
             })
         });
-        // Медиа-клавиши громкости egui не знает: их запомнил цикл окна.
-        if let Some(media) = crate::hotkeys::take_media() {
-            let mods = ui.input(|i| i.modifiers);
-            if let Some(c) = Combo::from_media(media, mods) {
-                self.store_combo(&slot, Some(c));
-                self.stop_capture();
-            }
-            return;
-        }
-        let Some((key, mods)) = press else { return };
-        let new = match key {
-            Key::Escape => {
-                self.stop_capture();
-                return;
-            }
-            Key::Backspace => None,
-            _ => match Combo::from_press(key, mods) {
-                Some(c) => Some(c),
+        let combo = match press {
+            Some((Key::Escape, _)) => return self.stop_capture(),
+            Some((Key::Backspace | Key::Delete, m)) if m.is_none() => return self.store_combo(slot, None),
+            Some((key, mods)) => Combo::from_press(key, mods),
+            None => match self.media_press.take() {
+                Some(c) => c,
                 None => return,
             },
         };
-        self.store_combo(&slot, new);
-        self.stop_capture();
+        if let Some(c) = combo {
+            self.store_combo(slot, Some(c));
+        } else {
+            self.shared.hotkey_edit.lock().unwrap().error = Some(Conflict::Invalid);
+        }
     }
 
     /// Записать (или убрать) сочетание ячейки в настройки.
-    fn store_combo(&self, slot: &Slot, new: Option<Combo>) {
-        let mut s = self.shared.settings.lock().unwrap();
-        match (slot, new) {
-            (Slot::Global(a), Some(c)) => {
-                s.hotkeys.insert(*a, c);
-            }
-            (Slot::Global(a), None) => {
-                s.hotkeys.remove(a);
-            }
-            (Slot::App(a, exe), Some(c)) => {
-                s.app_hotkeys.insert((*a, exe.clone()), c);
-            }
-            (Slot::App(a, exe), None) => {
-                s.app_hotkeys.remove(&(*a, exe.clone()));
-            }
-            (Slot::Device(id), Some(c)) => {
-                s.device_hotkeys.insert(id.clone(), c);
-            }
-            (Slot::Device(id), None) => {
-                s.device_hotkeys.remove(id);
-            }
-            (Slot::DeviceVol(a, id), Some(c)) => {
-                s.device_vol_hotkeys.insert((*a, id.clone()), c);
-            }
-            (Slot::DeviceVol(a, id), None) => {
-                s.device_vol_hotkeys.remove(&(*a, id.clone()));
-            }
+    fn store_combo(&mut self, slot: Slot, new: Option<Combo>) {
+        let mut edit = self.shared.hotkey_edit.lock().unwrap();
+        if edit.pending.is_some() {
+            return;
         }
-        s.save();
+        self.capture = None;
+        self.media_press = None;
+        edit.error = None;
+        self.shared.capturing.store(false, Ordering::SeqCst);
+        if self.standalone {
+            let mut s = self.shared.settings.lock().unwrap();
+            match slot.assign(&mut s, new, |_| true) {
+                Ok(()) => s.save(),
+                Err(e) => edit.error = Some(e),
+            }
+        } else {
+            edit.pending = Some((slot, new));
+            crate::tray::reload_hotkeys();
+        }
+        self.shared.request_repaint();
     }
 
-    /// Поле сочетания в заданном месте (макет «Горячие клавиши», вариант 1, 25.10.2026): рамка `border_strong`, внутри текст
-    /// сочетания (моно 11.5) по центру, не задано — «—»; идёт запись — рамка `accent` 1.5, подложка и «Нажмите…»; занято другой
-    /// программой — красная точка слева. Щелчок — запись.
+    /// Поле сочетания: запись по щелчку, отдельная кнопка сброса справа.
     fn hotkey_field(&mut self, ui: &mut Ui, rect: Rect, name: &str, slot: Slot, combo: Option<Combo>) {
         let p = crate::contrast::palette(ui.ctx());
         let capturing = self.capture.as_ref() == Some(&slot);
         let taken = combo.is_some() && self.shared.hotkey_free.lock().unwrap().get(&slot.key()).copied() == Some(false);
-        let response = ui.interact(rect, ui.id().with(("hotkey", slot.key())), Sense::click());
+        let id = ui.id().with(("hotkey", slot.key()));
+        let mut field = rect;
+        if combo.is_some() {
+            field.max.x -= 26.0;
+        }
+        let response = ui.interact(field, id, Sense::click());
         if capturing {
             ui.painter().rect_filled(rect, radius::CONTROL, p.soft(p.accent));
             ui.painter().rect_stroke(rect, radius::CONTROL, Stroke::new(1.5, p.accent), StrokeKind::Inside);
@@ -1423,22 +1416,42 @@ impl Flyout {
         } else {
             ("—".to_string(), FontId::proportional(12.5), p.faint)
         };
-        let inner = rect.shrink2(vec2(if taken { 14.0 } else { 6.0 }, 0.0));
+        let mut inner = field.shrink2(vec2(4.0, 0.0));
+        if taken {
+            inner.min.x += 11.0;
+        }
         let width = ui.painter().layout_no_wrap(text.clone(), font.clone(), color).size().x;
         if width <= inner.width() {
-            let center = pos2(rect.center().x + if taken { 4.0 } else { 0.0 }, rect.center().y);
-            ui.painter().text(center, Align2::CENTER_CENTER, &text, font, color);
+            ui.painter().text(inner.center(), Align2::CENTER_CENTER, &text, font, color);
         } else {
-            text_clipped(ui, inner, &text, font, color);
+            paint_clipped(ui, inner, &text, font, color);
         }
         if taken {
             ui.painter().circle_filled(pos2(rect.left() + 9.0, rect.center().y), 3.5, p.danger);
         }
-        anvil_ui::widgets::focus_ring(ui, rect, &response, radius::CONTROL);
+        anvil_ui::widgets::focus_ring(ui, field, &response, radius::CONTROL);
         let hint = if capturing { T::CaptureHint.get() } else { T::Change.get() };
+        let hint = if width > inner.width() { format!("{text}\n{hint}") } else { hint.to_owned() };
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
-        if response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint).clicked() && !capturing {
-            self.stop_capture();
+        if combo.is_some() {
+            let area = Rect::from_min_max(field.right_top(), rect.right_bottom());
+            let clear = ui.interact(area, id.with("clear"), Sense::click());
+            if clear.hovered() {
+                ui.painter().rect_filled(area.shrink(2.0), radius::CONTROL, p.hover);
+            }
+            let glyph = Rect::from_center_size(area.center(), vec2(14.0, 14.0));
+            anvil_ui::icons::paint(ui.painter(), glyph, anvil_ui::Icon::Close, p.weak);
+            anvil_ui::widgets::focus_ring(ui, area, &clear, radius::CONTROL);
+            let label = format!("{}: {name}", T::ClearHotkey.get());
+            clear.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+            if clear.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label).clicked() {
+                self.store_combo(slot, None);
+                return;
+            }
+        }
+        let response = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint);
+        if response.clicked() && !capturing {
+            response.surrender_focus();
             self.start_capture(slot);
         }
     }
@@ -2438,7 +2451,14 @@ impl Flyout {
         });
         ui.add_space(6.0);
         let p = crate::contrast::palette(ui.ctx());
-        ui.label(egui::RichText::new(T::HotkeysHint.get()).size(11.5).color(p.faint));
+        let error = self.shared.hotkey_edit.lock().unwrap().error;
+        let (hint, color) = match error {
+            Some(Conflict::Duplicate) => (T::DuplicateHotkey, p.danger),
+            Some(Conflict::Unavailable) => (T::UnavailableHotkey, p.danger),
+            Some(Conflict::Invalid) => (T::InvalidHotkey, p.danger),
+            None => (T::HotkeysHint, p.faint),
+        };
+        ui.label(egui::RichText::new(hint.get()).size(11.5).color(color));
         // Пояснение к красной точке — только когда она где-то есть.
         if self.shared.hotkey_free.lock().unwrap().values().any(|free| !free) {
             ui.add_space(3.0);

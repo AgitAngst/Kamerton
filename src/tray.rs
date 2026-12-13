@@ -35,7 +35,7 @@ use crate::audio::{Control, Event, Flow, Roles, Snapshot, Target, model};
 use crate::config::{IconColor, TrayIcon};
 use crate::duck::{self, Ducker};
 use crate::flyout::Shared;
-use crate::hotkeys::{Action, AppAction, Combo, next_output};
+use crate::hotkeys::{Action, AppAction, Combo, Slot as Bound, next_output};
 use crate::mark::{self, MarkFrame, MarkScene, SpeakerFrame, SpeakerScene};
 use crate::mark_render;
 use crate::placement::Rect;
@@ -112,17 +112,6 @@ pub fn wheel_step(delta: i16) -> f32 {
     delta as f32 / 120.0 * WHEEL_STEP
 }
 
-/// Что висит на зарегистрированном сочетании.
-#[derive(Debug, Clone)]
-enum Bound {
-    Global(Action),
-    App(AppAction, String),
-    /// Сделать устройство основным.
-    Device(String),
-    /// Громкость устройства вывода (любого, не только основного).
-    DeviceVolume(AppAction, String),
-}
-
 /// Зарегистрированные сочетания трея: id → действие. Живут в потоке трея.
 static BOUND: Mutex<Vec<(i32, Bound)>> = Mutex::new(Vec::new());
 
@@ -147,28 +136,35 @@ fn register_hotkeys(hwnd: HWND) {
     }
     let mut free = std::collections::HashMap::new();
     if !ctx.shared.capturing.load(Ordering::SeqCst) {
-        let settings = ctx.shared.settings.lock().unwrap().clone();
-        let mut items: Vec<(String, Bound, Combo)> = Vec::new();
-        for (a, c) in &settings.hotkeys {
-            items.push((format!("hotkey.{}", a.key()), Bound::Global(*a), *c));
-        }
-        for ((a, exe), c) in &settings.app_hotkeys {
-            items.push((format!("apphotkey.{}.{}", a.key(), exe), Bound::App(*a, exe.clone()), *c));
-        }
-        for (id, c) in &settings.device_hotkeys {
-            items.push((format!("devhotkey.{id}"), Bound::Device(id.clone()), *c));
-        }
-        for ((a, id), c) in &settings.device_vol_hotkeys {
-            items.push((format!("devvolkey.{}.{id}", a.key()), Bound::DeviceVolume(*a, id.clone()), *c));
-        }
-        for (n, (key, what, combo)) in items.into_iter().enumerate() {
-            let id = n as i32 + 1;
-            let Some(vk) = combo.vk() else { continue };
+        let mut edit = ctx.shared.hotkey_edit.lock().unwrap();
+        let mut settings = ctx.shared.settings.lock().unwrap();
+        let mut register = |what: &Bound, combo: Combo| {
+            let id = bound.len() as i32 + 1;
+            let Some(vk) = combo.vk() else { return false };
             let mods = HOT_KEY_MODIFIERS(combo.mods()) | MOD_NOREPEAT;
             let ok = unsafe { RegisterHotKey(Some(hwnd), id, mods, vk) }.is_ok();
-            free.insert(key, ok);
             if ok {
-                bound.push((id, what));
+                bound.push((id, what.clone()));
+            }
+            ok
+        };
+        // Сначала пробуем новое сочетание. При отказе Windows восстановим прежнее из настроек.
+        let mut registered = None;
+        if let Some((slot, new)) = edit.pending.take() {
+            match slot.assign(&mut settings, new, |c| register(&slot, c)) {
+                Ok(()) => {
+                    settings.save();
+                    if new.is_some() {
+                        free.insert(slot.key(), true);
+                        registered = Some(slot);
+                    }
+                }
+                Err(e) => edit.error = Some(e),
+            }
+        }
+        for (slot, combo) in Bound::bindings(&settings) {
+            if Some(&slot) != registered.as_ref() {
+                free.insert(slot.key(), register(&slot, combo));
             }
         }
     }
@@ -191,6 +187,9 @@ pub fn apps_with_exe<'a>(s: &'a crate::audio::Snapshot, exe: &str) -> Vec<&'a cr
 
 fn run_hotkey(hwnd: HWND, id: i32) {
     let ctx = CTX.get().expect("tray context");
+    if ctx.shared.capturing.load(Ordering::SeqCst) {
+        return;
+    }
     let what = BOUND.lock().unwrap().iter().find(|(i, _)| *i == id).map(|(_, w)| w.clone());
     let Some(what) = what else { return };
     let c = &ctx.control;
@@ -217,7 +216,7 @@ fn run_hotkey(hwnd: HWND, id: i32) {
         Bound::Device(id) => {
             let _ = c.set_default(&id, Roles::All);
         }
-        Bound::DeviceVolume(action, id) => {
+        Bound::DeviceVol(action, id) => {
             let Ok(s) = c.snapshot() else { return };
             let Some(d) = s.devices.iter().find(|d| d.id == id && d.flow == Flow::Render) else { return };
             let t = Target::Device(d.id.clone());

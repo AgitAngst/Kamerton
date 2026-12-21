@@ -7,13 +7,18 @@ Versions before 1.5.0 are on the GitHub Releases page (release notes of each tag
 
 - Tray memory: the GPUI window is now created lazily, on the first request
   (tray click, IPC show, volume OSD), instead of being pre-created hidden at
-  startup. Until then the tray process keeps no D3D/DirectWrite stack and draws
-  no warming frame: measured private bytes in the tray before the first open
-  dropped from 36.9–57.3 MB (512fdf5, same-period pairs) to 15.5 MB, below the
-  egui 1.4.1 figure of 27.8 MB. After the first open the resident set is the
-  same as before (paired runs within noise), the first open pays window
-  creation once (~0.14 s median vs ~0.07 s), warm opens are unchanged
-  (~13 ms), and no growth was measured over repeated open/hide cycles.
+  startup. Until then there is no window, no window surface, no first frame
+  (glyphs/textures) and no window threads — the GPUI application init itself
+  still loads the d3d11/dwrite modules (76 modules before the first open vs
+  84 after). Measured private bytes in the tray before the first open dropped
+  from 36.9–57.3 MB (512fdf5, same-period pairs) to 15.5 MB, below the
+  egui 1.4.1 figure of 27.8 MB. After the first open the resident set matches
+  the baseline within same-period pairs (environment drift is ±20 MB, so
+  small differences are not significant); the first open pays window creation
+  once (0.09–0.27 s across measurements vs 0.03–0.08 s), warm opens are
+  unchanged (~13 ms), and no growth was measured over repeated open/hide
+  cycles. A stuck OPENING state (frame never scheduled) now recovers on the
+  next tray click instead of ignoring clicks forever.
   Numbers and method: `kamerton-scratch/reports/gpui-memory.md`,
   `scripts/profile-gpui-memory.py`.
 - Window corners (owner, 2026-12-21): the flyout and the mixer window got

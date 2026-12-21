@@ -197,9 +197,11 @@ fn corner_plates(palette: Palette) -> AnyElement {
         return div().into_any_element();
     }
     // Только цвета палитры набора: серебро — текст поверх фона с прозрачностью (в обеих темах
-    // блик читается на своей накладке, кромка — темнее её).
+    // блик читается на своей накладке, кромка — темнее её). В тёмной теме тело накладки —
+    // светло-серебристое (text с высокой прозрачностью поверх тёмного card), блик почти
+    // белый, кромка — тень фоном поверх серебра (решение владельца, 21.12.2026).
     let (plate_c, glint_c, edge_c): (Hsla, Hsla, Hsla) = if palette.dark {
-        (palette.text.opacity(0.20).into(), palette.text.opacity(0.65).into(), palette.bg.opacity(0.60).into())
+        (palette.text.opacity(0.75).into(), palette.text.opacity(0.95).into(), palette.bg.opacity(0.50).into())
     } else {
         (palette.text.opacity(0.08).into(), palette.text.opacity(0.28).into(), palette.text.opacity(0.16).into())
     };
@@ -365,6 +367,8 @@ pub struct Shared {
     hwnd: AtomicIsize,
     state: AtomicU8,
     hidden_at: AtomicU64,
+    /// Когда последнее открытие поставлено (восстановление зависшего OPENING в toggle).
+    opened_at: AtomicU64,
     /// Открыть у этого места; `true` — по щелчку: взять фокус и закрываться, когда он потерян.
     pending: Mutex<Option<(PxRect, bool)>>,
     close: AtomicBool,
@@ -397,6 +401,7 @@ impl Shared {
             hwnd: AtomicIsize::new(hwnd),
             state: AtomicU8::new(HIDDEN),
             hidden_at: AtomicU64::new(0),
+            opened_at: AtomicU64::new(0),
             pending: Mutex::new(None),
             close: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
@@ -499,7 +504,8 @@ impl Shared {
         self.settings.lock().unwrap().expanded
     }
 
-    /// Щелчок по значку: открыто — закрыть; закрыто — открыть у значка; открывается — ничего.
+    /// Щелчок по значку: открыто — закрыть; закрыто — открыть у значка; открывается —
+    /// ничего, кроме восстановления зависшего открытия (см. OPENING ниже).
     pub fn toggle(&self, anchor: PxRect) {
         match self.state.load(Ordering::SeqCst) {
             OPEN => {
@@ -511,6 +517,20 @@ impl Shared {
             }
             // Плашка не окно микшера: щелчок по значку открывает его сразу.
             OSD => self.open(anchor, true),
+            // Зависшее открытие (кадр не состоялся дольше 1,5 с — напр., потерянное
+            // пробуждение): повторный толчок показом и воротами, без смены состояния
+            // и без постоянной перерисовки. До окна (hwnd=0) толчок не нужен — там
+            // pending подберёт строитель.
+            OPENING
+                if self.hwnd() != 0 && sys::now_ms().saturating_sub(self.opened_at.load(Ordering::SeqCst)) > 1500 =>
+            {
+                let hwnd = self.hwnd();
+                sys::show_noactivate(hwnd);
+                sys::invalidate(hwnd);
+                self.opened_at.store(sys::now_ms(), Ordering::SeqCst);
+                self.window_gate.open();
+                (self.wake)();
+            }
             _ => {}
         }
     }
@@ -530,6 +550,10 @@ impl Shared {
         }
         *self.osd.lock().unwrap() = None;
         *self.pending.lock().unwrap() = Some((anchor, by_click));
+        // Забытая просьба закрытия (request_close без окна/ghost) не должна
+        // закрывать окно сразу после открытия.
+        self.close.store(false, Ordering::SeqCst);
+        self.opened_at.store(sys::now_ms(), Ordering::SeqCst);
         self.state.store(OPENING, Ordering::SeqCst);
         // Окна ещё может не быть (hwnd=0, ленивое создание): показ сделает
         // строитель окна, здесь только просьба и пробуждения.
@@ -6178,5 +6202,21 @@ mod tests {
         assert!(matches!(fut.as_mut().poll(&mut tcx), Poll::Pending));
         gate.open();
         assert!(matches!(fut.as_mut().poll(&mut tcx), Poll::Ready(())));
+    }
+
+    #[test]
+    fn gate_open_before_wait_is_not_lost() {
+        // Регрессия повторного открытия: просьба, пришедшая до того, как мост
+        // встал на ворота, не должна теряться (уровневый dirty, не краевой).
+        let gate = Gate::new();
+        gate.open();
+        let mut fut = Box::pin(gate.wait());
+        use std::task::{Context as TC, Poll};
+        let waker = Waker::noop();
+        let mut tcx = TC::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut tcx), Poll::Ready(())));
+        // И съедено: следующий полл без open — Pending.
+        let mut fut2 = Box::pin(gate.wait());
+        assert!(matches!(fut2.as_mut().poll(&mut tcx), Poll::Pending));
     }
 }

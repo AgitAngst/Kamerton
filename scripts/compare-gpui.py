@@ -544,8 +544,12 @@ def wait_hidden(pid, timeout=5):
 
 
 def close_flyout(pid):
+    # Только главное окно flyout (Zed::Window): WM_CLOSE служебному окну платформы
+    # GPUI (Zed::PlatformWindow, hidden top-level) уничтожает его, и диспетчер
+    # foreground-задач мёртв навсегда — повторные открытия висят в OPENING.
+    # Доказано пробой probe_poison (gpui-memory-reopen): окно платформы пропадает.
     for hwnd in windows_of_pid(pid):
-        if window_class(hwnd) != "KamertonTray":
+        if window_class(hwnd) == "Zed::Window":
             user32.PostMessageW(hwnd, WM_CLOSE, None, None)
 
 

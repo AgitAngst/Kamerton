@@ -28,8 +28,10 @@ What changed under the hood:
   d3d11/dwrite modules: 76 before the first open vs 84 after). The first open
   pays window creation once (0.09–0.27 s vs 0.03–0.08 s), warm opens are
   unchanged (~13 ms), no growth over repeated open/hide cycles, and a stuck
-  OPENING state now recovers on the next tray click. Numbers and method:
-  `kamerton-scratch/reports/gpui-memory.md`, `scripts/profile-gpui-memory.py`.
+  OPENING state now recovers on the next tray click. Measured with
+  `scripts/profile-gpui-memory.py` (private bytes, working set and allocation
+  breakdown over the tray lifecycle: before opening, open, hidden, repeated
+  cycles).
 - Media keys while recording a hotkey are captured with a low-level keyboard
   hook that is installed only for the duration of the capture (GPUI does not
   deliver media keys); the key itself is not swallowed, as before.
@@ -43,8 +45,7 @@ What changed under the hood:
   backgrounds are transparent now, so outside the arc the desktop shows
   through instead of the white D3D `Opaque` corners. No glint on the volume
   OSD or in high-contrast mode. Verified on real windows over a solid
-  backing in both themes, cropped strictly to the client area
-  (`kamerton-scratch/gpui/profile/corners9/`).
+  backing in both themes, cropped strictly to the client area.
 
 Known differences from 1.4.1: the "Tray icon" and "Icon colour" segmented
 controls move their thumb instantly (no slide animation), kit text buttons
@@ -55,5 +56,4 @@ rules, night times) are mouse-driven, and the drag cursor does not switch to
 Both release builds were compared on the build PC with
 `scripts/compare-gpui.py` (launch, warm tray open, idle/open CPU and RAM,
 read-only functional checks; GPU counters had no per-process instances for
-the hidden tray, so GPU usage is reported as not measured there); numbers
-and limits are in `kamerton-scratch/reports/gpui.md`.
+the hidden tray, so GPU usage is reported as not measured there).

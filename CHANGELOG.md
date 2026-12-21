@@ -5,8 +5,8 @@ Versions before 1.5.0 are on the GitHub Releases page (release notes of each tag
 
 ## 1.5.1 — 2026-12-21
 
-- Removed: the decorative corner glints on the flyout and mixer windows
-  (owner, 2026-12-21: not needed). The windows keep their normal rounded
+- Removed: the decorative corner glints on the flyout and mixer windows.
+  The windows keep their normal rounded
   corners; window backgrounds stay transparent, so outside the arc the
   desktop shows through instead of the white D3D `Opaque` corners.
 - Fixed: a white square patch outside the bottom rounded corners of the

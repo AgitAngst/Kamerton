@@ -89,6 +89,11 @@ pub enum T {
     Animation,
     WheelOutside,
     LogScale,
+    MoreInfo,
+    ScaleHelp,
+    MixerHelp,
+    RouteHelp,
+    DuckHelp,
     Osd,
     Autostart,
     ActPrev,
@@ -189,7 +194,7 @@ pub enum T {
 
 impl T {
     #[cfg(test)]
-    pub const ALL: [T; 147] = [
+    pub const ALL: [T; 152] = [
         T::NoApps,
         T::Mute,
         T::Unmute,
@@ -246,6 +251,11 @@ impl T {
         T::Animation,
         T::WheelOutside,
         T::LogScale,
+        T::MoreInfo,
+        T::ScaleHelp,
+        T::MixerHelp,
+        T::RouteHelp,
+        T::DuckHelp,
         T::Osd,
         T::Autostart,
         T::ActPrev,
@@ -411,6 +421,23 @@ impl T {
             T::Animation => ("Анимация открытия", "Opening animation"),
             T::WheelOutside => ("Колесо вне окна меняет громкость", "Wheel outside the window changes volume"),
             T::LogScale => ("Логарифмическая шкала", "Logarithmic scale"),
+            T::MoreInfo => ("Подробнее", "More about"),
+            T::ScaleHelp => (
+                "В начале шкалы легче точно настроить тихий звук.",
+                "The start of the slider gives finer control over low volumes.",
+            ),
+            T::MixerHelp => (
+                "Меню программы: правый щелчок или Shift+F10 на ползунке.",
+                "Right-click an app or press Shift+F10 on its slider for the menu.",
+            ),
+            T::RouteHelp => (
+                "Перетащите программу на устройство для смены выхода.",
+                "Drag an app onto a device to change its output.",
+            ),
+            T::DuckHelp => (
+                "Пока звучит главная программа, Kamerton снижает громкость остальных. Потом возвращает прежний уровень.",
+                "While a priority app plays, Kamerton lowers other apps’ volume, then restores it.",
+            ),
             T::Osd => ("Плашка громкости", "Volume popup"),
             T::Autostart => ("Запускать при входе в Windows", "Start with Windows"),
             T::ActPrev => ("Предыдущее", "Previous"),
@@ -475,7 +502,7 @@ impl T {
             T::MakeDefaultShort => ("Основным", "Make default"),
             T::TabSystem => ("Система", "System"),
             T::TrayIconRow => ("Значок", "Tray icon"),
-            T::IconColorRow => ("Цвет значка", "Icon color"),
+            T::IconColorRow => ("Цвет", "Color"),
             T::AppHotkeysHint => (
                 "Сочетания программы — правый щелчок по её строке → «Горячие клавиши…»",
                 "App hotkeys: right-click its row → “Hotkeys…”",
@@ -489,9 +516,10 @@ impl T {
             T::ColorAzure => ("Лазурь", "Azure"),
             T::Rules => ("Правила", "Rules"),
             T::LimitDevice => ("Общий (устройство по умолчанию)", "Overall (default device)"),
-            T::LimitNote => {
-                ("Громкость выше потолка возвращается на потолок.", "Volume above the limit is brought back to it.")
-            }
+            T::LimitNote => (
+                "Если громкость превысит лимит, Kamerton снизит её до лимита.",
+                "If the volume exceeds the limit, Kamerton turns it back down to the limit.",
+            ),
             T::AddApp => ("Добавить программу…", "Add an app…"),
             T::DuckSection => ("Приглушение", "Ducking"),
             T::DuckSwitch => ("Приглушать остальные программы", "Quiet the other apps"),

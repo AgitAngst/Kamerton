@@ -60,7 +60,7 @@ pub const BOTTOM: f32 = 8.0;
 const INSET: f32 = 4.0;
 /// Поле внутри строки устройства слева и справа: значок и «без звука» встают в колонки программ.
 const ITEM_PAD: f32 = PAD_X - INSET;
-const SEGMENTED_W: f32 = 240.0;
+const SEGMENTED_W: f32 = 250.0;
 const NAV_TILE: f32 = 52.0;
 /// Вкладка «Настроек»: высота полосы вкладок и минимальная высота тела (одна на все вкладки — окно не прыгает).
 const TAB_BODY_H: f32 = 176.0;
@@ -691,6 +691,11 @@ fn dd_item_focus_key(dropdown: &str, idx: usize) -> String {
     format!("dd-item:{dropdown}:{idx}")
 }
 
+fn dropdown_step(index: usize, len: usize, down: bool) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    Some(if down { index.saturating_add(1) } else { index.saturating_sub(1) }.min(last))
+}
+
 /// Разобрать ключ фокуса пункта списка обратно.
 fn parse_dd_item_focus_key(key: &str) -> Option<(&str, usize)> {
     let rest = key.strip_prefix("dd-item:")?;
@@ -736,6 +741,8 @@ pub struct FlyoutView {
     held: HashMap<Target, (f32, Instant)>,
     icons: HashMap<String, Option<Arc<RenderImage>>>,
     page: Page,
+    from_settings: bool,
+    help: Option<&'static str>,
     deleting: Option<usize>,
     focus_app: Option<String>,
     capture: Option<Slot>,
@@ -778,7 +785,6 @@ pub struct FlyoutView {
     /// Открытый выпадающий список: ключ и данные последнего отрисованного поля.
     open_dropdown: Option<String>,
     dropdown_data: HashMap<String, DropdownData>,
-    dropdown_anchor: Rc<RefCell<Option<Bounds<Pixels>>>>,
     dropdown_scrolls: HashMap<String, ScrollHandle>,
     profile_inputs: HashMap<usize, Entity<TextInput>>,
     /// Кэш картинок значков трея для сегментов «В трее».
@@ -849,6 +855,8 @@ impl FlyoutView {
             held: HashMap::new(),
             icons: HashMap::new(),
             page: Page::Mixer,
+            from_settings: false,
+            help: None,
             focus_app: None,
             deleting: None,
             capture: None,
@@ -878,7 +886,6 @@ impl FlyoutView {
             open_menu: None,
             open_dropdown: None,
             dropdown_data: HashMap::new(),
-            dropdown_anchor: Rc::new(RefCell::new(None)),
             dropdown_scrolls: HashMap::new(),
             profile_inputs: HashMap::new(),
             tray_glyphs: HashMap::new(),
@@ -1083,6 +1090,9 @@ impl FlyoutView {
         self.placed.set(None);
         self.held.clear();
         self.page = Page::Mixer;
+        self.from_settings = false;
+        self.help = None;
+        self.deleting = None;
         self.stop_capture();
         self.open_menu = None;
         self.open_dropdown = None;
@@ -1449,6 +1459,29 @@ fn app_name(a: &AudioApp) -> String {
     }
 }
 
+/// Убираем общее описание, только если короткая подпись однозначна.
+fn route_label(name: &str, devices: &[Device], flow: Flow) -> String {
+    fn compact(s: &str) -> &str {
+        let inner = s.strip_suffix(')').and_then(|s| s.split_once(" (")).map_or(s, |(_, v)| v);
+        let model = inner.strip_suffix(" Stereo").unwrap_or(inner);
+        if model.chars().any(|c| c.is_ascii_digit()) { model } else { s }
+    }
+    let others = || devices.iter().filter(|d| d.flow == flow && d.name != name);
+    let short = compact(name);
+    let label = if others().any(|d| compact(&d.name) == short) { name } else { short };
+    let chars: Vec<_> = label.chars().collect();
+    if chars.len() <= 14 {
+        return label.to_string();
+    }
+    // Оставляем различающий фрагмент даже перед одинаковым длинным суффиксом.
+    let common =
+        others().map(|d| label.chars().zip(d.name.chars()).take_while(|(a, b)| a == b).count()).max().unwrap_or(0);
+    if common > 6 && common < chars.len() - 7 {
+        return format!("…{}…", chars[common - 5..common + 7].iter().collect::<String>());
+    }
+    format!("{}…{}", chars[..6].iter().collect::<String>(), chars[chars.len() - 7..].iter().collect::<String>())
+}
+
 fn key_id(k: &AppKey) -> String {
     format!("{}␟{}", k.device, k.exe)
 }
@@ -1531,7 +1564,7 @@ impl FlyoutView {
         if std::env::var_os("KAMERTON_TRACE").is_some() {
             eprintln!("trace: on_key key={} held={}", event.keystroke.key, event.is_held);
         }
-        if event.is_held {
+        if event.is_held && !(self.open_dropdown.is_some() && matches!(event.keystroke.key.as_str(), "up" | "down")) {
             return;
         }
         let key = event.keystroke.key.as_str();
@@ -1544,9 +1577,12 @@ impl FlyoutView {
             cx.notify();
             return;
         }
-        // Меню закрывает Esc само (и гасит событие); здесь не вмешиваемся.
+        // При открытии мышью фокус может ещё оставаться вне панели.
         if self.open_menu.as_ref().is_some_and(|m| m.state.is_visible()) {
             if key.eq_ignore_ascii_case("escape") {
+                if self.open_menu.as_ref().is_some_and(|m| m.state.is_open()) {
+                    self.close_menu(window, cx);
+                }
                 cx.stop_propagation();
             }
             return;
@@ -1557,6 +1593,41 @@ impl FlyoutView {
             cx.notify();
             return;
         }
+        if self.open_dropdown.is_some() {
+            match key {
+                "up" | "down" => self.step_dropdown(key == "down", window, cx),
+                "escape" => self.dismiss_dropdown(window, cx),
+                "enter" | "space" => {
+                    if let Some((id, index)) = self.focused_item(window, cx)
+                        && self.open_dropdown.as_ref() == Some(&id)
+                        && let Some(data) = self.dropdown_data.get(&id)
+                        && index < data.labels.len()
+                    {
+                        let pick = data.pick.clone();
+                        self.dismiss_dropdown(window, cx);
+                        pick(self, index, window, cx);
+                    } else {
+                        self.dismiss_dropdown(window, cx);
+                    }
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if key.eq_ignore_ascii_case("f10")
+            && mods.shift
+            && !mods.control
+            && !mods.alt
+            && let Some(Target::App(k)) = self.focused_slider_target(window, cx)
+        {
+            let pos = self.click_bounds.borrow().get(&format!("app:{}", key_id(&k))).map(|b| b.origin);
+            if let Some(pos) = pos {
+                self.open_app_menu(&k, pos, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         // Enter/Space на сфокусированном своём контроле (dropdown, сегменты, кнопки-строки):
         // kit-виджеты активируются сами, здесь — только зарегистрированные div-контролы.
         if matches!(key, "enter" | "space") && !mods.control && !mods.alt {
@@ -1564,20 +1635,6 @@ impl FlyoutView {
                 .focused(cx)
                 .and_then(|focused| self.focus_map.iter().find(|(_, h)| **h == focused).map(|(k, _)| k.clone()));
             let act = focused_key.as_ref().and_then(|k| self.activators.get(k).cloned());
-            // Пункт списка без зарегистрированной активации (кадр ещё не перестроил карту) —
-            // тот же выбор по разобранному ключу фокуса.
-            if act.is_none()
-                && let Some(map_key) = &focused_key
-                && let Some((dd_key, idx)) = parse_dd_item_focus_key(map_key)
-                && let Some(data) = self.dropdown_data.get(dd_key).cloned()
-            {
-                let pick = data.pick.clone();
-                pick(self, idx, window, cx);
-                self.open_dropdown = None;
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
             if let Some(act) = act {
                 cx.stop_propagation();
                 act(self, window, cx);
@@ -1585,15 +1642,13 @@ impl FlyoutView {
                 return;
             }
         }
-        if self.open_dropdown.is_some() && key.eq_ignore_ascii_case("escape") {
-            self.open_dropdown = None;
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
         if key.eq_ignore_ascii_case("escape") && !self.mixer {
             cx.stop_propagation();
-            self.close(window);
+            if self.page == Page::Mixer {
+                self.close(window);
+            } else {
+                self.go_back(window, cx);
+            }
             return;
         }
         // `M` и `+`/`=`/`-` на сфокусированном ползунке громкости (F-08 эталона).
@@ -2005,7 +2060,7 @@ impl FlyoutView {
             }
             *entry
         };
-        let eased = anvil_gpui::motion::ease_out(progress);
+        let eased = if expandable { anvil_gpui::motion::ease_out(progress) } else { 0.0 };
         let extra = APP_EXTRA * eased;
         self.row_extra_next += extra;
         let quiet = a.muted || silent;
@@ -2041,7 +2096,7 @@ impl FlyoutView {
         let target = Target::App(a.key.clone());
         let shown = self.shown_value(&target, a.volume);
         let slider_key = format!("app:{key}");
-        let slider_name = name.clone();
+        let slider_name = dest.map_or_else(|| name.clone(), |d| format!("{name} → {d}"));
         let slider = self.volume_slider(
             palette,
             &slider_key,
@@ -2067,7 +2122,7 @@ impl FlyoutView {
                 .child(name.clone()),
         );
         if sub.is_some() {
-            name_div = name_div.flex_none().max_w(px(168.0));
+            name_div = name_div.flex_none().max_w(px(110.0));
         } else {
             name_div = name_div.flex_1().min_w(px(0.0));
         }
@@ -2079,7 +2134,10 @@ impl FlyoutView {
                 .min_w(px(0.0))
                 .font(font_ui(11.5))
                 .text_size(px(11.5))
-                .child(div().truncate().child(sub_text.clone()));
+                .tooltip(tip(sub_text.clone()))
+                .child(div().truncate().child(
+                    dest.map_or_else(|| sub_text.clone(), |d| format!("→ {}", route_label(d, &snapshot.devices, flow))),
+                ));
             if expandable {
                 let mut c = palette.weak;
                 c.a *= 1.0 - eased;
@@ -2151,7 +2209,14 @@ impl FlyoutView {
                 this.bg(c)
             })
             .child(handle)
-            .child(div().absolute().left(px(27.0)).top(px(27.0 + extra)).child(slider))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(27.0))
+                    .top(px(27.0 + extra))
+                    .on_children_prepainted(self.capture_bounds(slider_key))
+                    .child(slider),
+            )
             .child(div().absolute().right(px(BUTTON + 8.0)).top(px(17.0)).child(self.number_div(palette, shown, quiet)))
             .child(div().absolute().right(px(0.0)).top(px(10.0)).child(mute));
         if expandable {
@@ -2167,8 +2232,8 @@ impl FlyoutView {
             let app_key = a.key.clone();
             row = row.on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
-                    this.open_app_menu(&app_key, event.position, cx);
+                cx.listener(move |this, event: &MouseDownEvent, w, cx| {
+                    this.open_app_menu(&app_key, event.position, w, cx);
                 }),
             );
         }
@@ -2284,6 +2349,8 @@ impl FlyoutView {
         }
         col = col.child(list);
         col = col.child(self.divider_row(palette));
+        let apps = mixer_apps(devs);
+        let show_help = output && apps.iter().any(|(_, a)| !a.system);
         col = col.child(
             div()
                 .h(px(MIXER_HEADER))
@@ -2294,13 +2361,25 @@ impl FlyoutView {
                 .font(font_semibold(14.0))
                 .text_size(px(14.0))
                 .text_color(palette.text)
-                .child((if output { T::VolumeMixer } else { T::RecordingApps }).get().to_string()),
+                .child((if output { T::VolumeMixer } else { T::RecordingApps }).get().to_string())
+                .when(show_help, |row| row.child(self.info_button(palette, "mixer-help", T::VolumeMixer.get(), cx))),
         );
+        if show_help && self.help == Some("mixer-help") {
+            let height = if snapshot.can_route { 72.0 } else { 40.0 };
+            self.row_extra_next += height;
+            col = col.child(
+                div()
+                    .px(px(PAD_X))
+                    .h(px(height))
+                    .flex_none()
+                    .child(Self::help_text(palette, T::MixerHelp))
+                    .when(snapshot.can_route, |el| el.child(Self::help_text(palette, T::RouteHelp))),
+            );
+        }
         if let Some(d) = default_muted(devs) {
             let d = d.clone();
             col = col.child(self.muted_banner(palette, &d, cx));
         }
-        let apps = mixer_apps(devs);
         let mut app_list = div().flex().flex_col().px(px(PAD_X));
         if apps.is_empty() {
             app_list = app_list.child(
@@ -2362,8 +2441,9 @@ impl FlyoutView {
                 IconButton::new(palette, "kamerton-footer-layers", Icon::Layers, T::Profiles.get())
                     .focus(layers_focus)
                     .tooltip(T::Profiles.get().to_string())
-                    .on_click(cx, |this, _w, cx| {
+                    .on_click(cx, |this, w, cx| {
                         this.page = Page::Profiles;
+                        this.focus_for("root", cx).focus(w, cx);
                         cx.notify();
                     }),
             )
@@ -2371,8 +2451,9 @@ impl FlyoutView {
                 IconButton::new(palette, "kamerton-footer-gear", Icon::Gear, T::Settings.get())
                     .focus(gear_focus)
                     .tooltip(T::Settings.get().to_string())
-                    .on_click(cx, |this, _w, cx| {
+                    .on_click(cx, |this, w, cx| {
                         this.page = Page::Settings;
+                        this.focus_for("root", cx).focus(w, cx);
                         this.focus_app = None;
                         cx.notify();
                     }),
@@ -2455,11 +2536,21 @@ enum SegmentGlyph {
 
 impl FlyoutView {
     fn focus_next(&mut self, _: &anvil_gpui::FocusNext, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_dropdown.is_some() {
+            self.step_dropdown(true, window, cx);
+            return;
+        }
         window.focus_next(cx);
+        cx.notify();
     }
 
     fn focus_prev(&mut self, _: &anvil_gpui::FocusPrev, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_dropdown.is_some() {
+            self.step_dropdown(false, window, cx);
+            return;
+        }
         window.focus_prev(cx);
+        cx.notify();
     }
 
     // ── Меню строк ──────────────────────────────────────────────────────────
@@ -2480,10 +2571,13 @@ impl FlyoutView {
         self.make_menu(MenuKind::Device, data, pos, cx);
     }
 
-    fn open_app_menu(&mut self, app_key: &AppKey, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        let Ok(snap) = self.control.snapshot() else { return };
+    fn open_app_menu(&mut self, app_key: &AppKey, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let snap = &self.all;
         let Some(d) = snap.devices.iter().find(|d| d.id == app_key.device) else { return };
         let Some(a) = d.apps.iter().find(|a| &a.key == app_key) else { return };
+        if a.system {
+            return;
+        }
         let data = MenuData {
             key: format!("{}␟{}", a.key.exe, a.key.device),
             is_default: false,
@@ -2492,10 +2586,33 @@ impl FlyoutView {
             app_key: Some(a.key.clone()),
             pinned: a.pinned.clone(),
             can_route: snap.can_route,
-            devices: d.flow_devices(&snap),
+            devices: d.flow_devices(snap),
         };
-        let _ = app_key;
         self.make_menu(MenuKind::App, data, pos, cx);
+        let trigger = self.focus_for(&format!("slider:app:{}", key_id(app_key)), cx);
+        self.open_menu.as_mut().unwrap().state.bind_trigger_focus(trigger);
+        // После обработки нажатия GPUI может вернуть фокус строке. Ставим его
+        // в меню, когда панель и её пункты уже вошли в дерево фокуса.
+        let view = cx.entity().downgrade();
+        let keyboard = window.last_input_was_keyboard();
+        window.on_next_frame(move |window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                let Some(menu) = this.open_menu.as_ref().filter(|m| m.state.is_open()) else { return };
+                if keyboard {
+                    let entries = menu_entries(crate::contrast::palette(cx, window), &menu.kind, &menu.data);
+                    anvil_gpui::focus_edge_item_scrolled(
+                        &entries,
+                        &menu.focus_items,
+                        Some(&menu.state.scroll_handle()),
+                        true,
+                        window,
+                        cx,
+                    );
+                } else {
+                    menu.container.focus(window, cx);
+                }
+            });
+        });
     }
 
     fn make_menu(&mut self, kind: MenuKind, data: MenuData, pos: Point<Pixels>, cx: &mut Context<Self>) {
@@ -2517,9 +2634,13 @@ impl FlyoutView {
     fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(m) = &mut self.open_menu {
             m.state.begin_close();
+            if self.page == Page::Mixer {
+                m.state.return_focus(window, cx);
+            } else {
+                self.focus_for("root", cx).focus(window, cx);
+            }
         }
         self.schedule_finish(cx);
-        let _ = window;
         cx.notify();
     }
 
@@ -2613,7 +2734,7 @@ impl FlyoutView {
             self.open_menu.as_mut().unwrap().focus_items = (0..entries.len()).map(|_| cx.focus_handle()).collect();
         }
         let menu = self.open_menu.as_ref().unwrap();
-        let mut root = div();
+        let mut root = div().absolute().inset_0().occlude();
         if menu.state.is_open() {
             root = root.child(
                 MenuScrim::new("kamerton-row-scrim").on_dismiss(cx, |this, window, cx| this.close_menu(window, cx)),
@@ -2681,18 +2802,12 @@ impl FlyoutView {
         let focus = self.focus_for(&format!("dropdown:{key}"), cx);
         self.register_activation(&format!("dropdown:{key}"), {
             let k = key.to_string();
-            move |this, _w, cx| this.toggle_dropdown(&k, cx)
+            move |this, w, cx| this.toggle_dropdown(&k, w, cx)
         });
         self.dropdown_data
             .insert(key.to_string(), DropdownData { labels: labels.clone(), selected, pick: Rc::new(on_pick) });
         let selected_text = labels.get(selected).cloned().unwrap_or_default();
-        let anchor_store = Rc::clone(&self.dropdown_anchor);
         let field = div()
-            .on_children_prepainted(move |bounds, _w, _cx| {
-                if let Some(b) = bounds.first() {
-                    *anchor_store.borrow_mut() = Some(*b);
-                }
-            })
             .id(ElementId::Name(SharedString::from(format!("dropdown-{key}"))))
             .w(px(width))
             .h(px(30.0))
@@ -2701,6 +2816,7 @@ impl FlyoutView {
             .bg(palette.field)
             .border_1()
             .border_color(palette.border_strong)
+            .focus(move |s| s.border_color(palette.accent))
             .cursor(CursorStyle::PointingHand)
             .track_focus(&focus)
             .role(anvil_gpui::gpui::Role::Button)
@@ -2717,24 +2833,49 @@ impl FlyoutView {
             .child(Icon::ArrowDown.element(px(14.0), palette.weak))
             .on_click(cx.listener({
                 let key_owned = key.to_string();
-                move |this, _e: &anvil_gpui::gpui::ClickEvent, _w, cx| {
-                    this.toggle_dropdown(&key_owned, cx);
+                move |this, _e: &anvil_gpui::gpui::ClickEvent, w, cx| {
+                    this.toggle_dropdown(&key_owned, w, cx);
                 }
             }));
-        div().child(field).into_any_element()
+        div().on_children_prepainted(self.capture_bounds(format!("dropdown:{key}"))).child(field).into_any_element()
+    }
+
+    fn focused_item(&self, window: &Window, cx: &App) -> Option<(String, usize)> {
+        let focus = window.focused(cx)?;
+        let (key, _) = self.focus_map.iter().find(|(_, h)| **h == focus)?;
+        let (id, index) = parse_dd_item_focus_key(key)?;
+        Some((id.to_string(), index))
+    }
+
+    fn dismiss_dropdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = self.open_dropdown.take() {
+            self.focus_for(&format!("dropdown:{key}"), cx).focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn step_dropdown(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.open_dropdown.clone() else { return };
+        let Some(data) = self.dropdown_data.get(&key) else { return };
+        let current = self.focused_item(window, cx).filter(|(id, _)| id == &key).map_or(data.selected, |(_, i)| i);
+        let Some(i) = dropdown_step(current, data.labels.len(), down) else { return };
+        self.focus_for(&dd_item_focus_key(&key, i), cx).focus(window, cx);
+        let handle = self.dropdown_scrolls.entry(key).or_default();
+        handle.scroll_to_item(i);
+        cx.notify();
     }
 
     /// Открыть/закрыть список поля (клик и Enter/Space — одно ядро).
-    fn toggle_dropdown(&mut self, key: &str, cx: &mut Context<Self>) {
+    fn toggle_dropdown(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.open_dropdown.as_deref() == Some(key) {
-            self.open_dropdown = None;
-        } else {
+            self.dismiss_dropdown(window, cx);
+        } else if let Some(d) = self.dropdown_data.get(key)
+            && !d.labels.is_empty()
+        {
             self.open_dropdown = Some(key.to_string());
-            if let Some(d) = self.dropdown_data.get(key) {
-                let handle = self.dropdown_scrolls.entry(key.to_string()).or_default().clone();
-                let off = (d.selected as f32 * 30.0 - 60.0).max(0.0);
-                handle.set_offset(point(px(0.0), px(-off)));
-            }
+            let i = d.selected.min(d.labels.len() - 1);
+            self.dropdown_scrolls.entry(key.to_string()).or_default().scroll_to_item(i);
+            self.focus_for(&dd_item_focus_key(key, i), cx).focus(window, cx);
         }
         cx.notify();
     }
@@ -2742,7 +2883,9 @@ impl FlyoutView {
     fn dropdown_overlay(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(open_key) = self.open_dropdown.clone() else { return div().into_any_element() };
         let Some(data) = self.dropdown_data.get(&open_key) else { return div().into_any_element() };
-        let Some(anchor) = *self.dropdown_anchor.borrow() else { return div().into_any_element() };
+        let Some(anchor) = self.click_bounds.borrow().get(&format!("dropdown:{open_key}")).copied() else {
+            return div().into_any_element();
+        };
         let labels = data.labels.clone();
         let selected = data.selected;
         let pick: PickHandler = Rc::clone(&data.pick);
@@ -2766,14 +2909,6 @@ impl FlyoutView {
             let is_sel = i == selected;
             let pick_c = Rc::clone(&pick);
             let item_focus = self.focus_for(&dd_item_focus_key(&open_key, i), cx);
-            self.register_activation(&dd_item_focus_key(&open_key, i), {
-                let pick_c = Rc::clone(&pick_c);
-                move |this, window, cx| {
-                    pick_c(this, i, window, cx);
-                    this.open_dropdown = None;
-                    cx.notify();
-                }
-            });
             list = list.child(
                 div()
                     .id(ElementId::Name(SharedString::from(format!("dropdown-item-{open_key}-{i}"))))
@@ -2783,6 +2918,7 @@ impl FlyoutView {
                     .rounded(px(sizes::RADIUS_CONTROL - 1.0))
                     .cursor(CursorStyle::PointingHand)
                     .hover(|s| s.bg(palette.popup_hover))
+                    .focus(move |s| s.bg(palette.popup_hover).border_1().border_color(palette.accent))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2800,20 +2936,21 @@ impl FlyoutView {
                     .role(anvil_gpui::gpui::Role::Button)
                     .aria_label(label.clone())
                     .on_click(cx.listener(move |this, _e: &anvil_gpui::gpui::ClickEvent, window, cx| {
+                        this.dismiss_dropdown(window, cx);
                         pick_c(this, i, window, cx);
-                        this.open_dropdown = None;
                         cx.notify();
                     })),
             );
         }
         div()
-            .child(MenuScrim::new("kamerton-dropdown-scrim").on_dismiss(cx, |this, _w, cx| {
-                this.open_dropdown = None;
-                cx.notify();
-            }))
+            .absolute()
+            .inset_0()
+            .occlude()
+            .child(MenuScrim::new("kamerton-dropdown-scrim").on_dismiss(cx, Self::dismiss_dropdown))
             .child(
                 div()
                     .absolute()
+                    .occlude()
                     .left(anchor.origin.x)
                     .top(px(top))
                     .w(px(f32::from(anchor.size.width)))
@@ -3249,7 +3386,9 @@ impl FlyoutView {
         }
         let apps = shown_apps(d);
         if apps.is_empty() {
-            card = card.child(self.note_row(palette, T::NoApps.get()));
+            card = card.child(
+                self.note_row(palette, if d.flow == Flow::Capture { T::NoRecordingApps } else { T::NoApps }.get()),
+            );
         }
         for a in apps {
             let peak = peaks.get(&Target::App(a.key.clone())).copied().unwrap_or(0.0);
@@ -3641,14 +3780,16 @@ impl FlyoutView {
         col.into_any_element()
     }
 
-    fn page_header(
-        &mut self,
-        palette: Palette,
-        title: &str,
-        id: &'static str,
-        cx: &mut Context<Self>,
-        on_back: impl Fn(&mut FlyoutView, &mut Window, &mut Context<FlyoutView>) + 'static,
-    ) -> AnyElement {
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_capture();
+        self.help = None;
+        self.deleting = None;
+        self.page = if std::mem::take(&mut self.from_settings) { Page::Settings } else { Page::Mixer };
+        self.focus_for("root", cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn page_header(&mut self, palette: Palette, title: &str, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
         let focus = self.focus_for(&format!("{id}-back"), cx);
         div()
             .flex()
@@ -3659,7 +3800,7 @@ impl FlyoutView {
                 IconButton::new(palette, id, Icon::ArrowLeft, T::Back.get())
                     .focus(focus)
                     .tooltip(T::Back.get().to_string())
-                    .on_click(cx, move |this, window, cx| on_back(this, window, cx)),
+                    .on_click(cx, Self::go_back),
             )
             .child(
                 div().font(font_semibold(14.5)).text_size(px(14.5)).text_color(palette.text).child(title.to_string()),
@@ -3676,6 +3817,27 @@ impl FlyoutView {
             .into_any_element()
     }
 
+    fn info_button(&mut self, palette: Palette, id: &'static str, label: &str, cx: &mut Context<Self>) -> AnyElement {
+        IconButton::at(palette, ElementId::Name(id.into()), Icon::Info, format!("{}: {label}", T::MoreInfo.get()))
+            .tooltip(if self.help == Some(id) { T::Hide.get() } else { T::MoreInfo.get() })
+            .focus(self.focus_for(id, cx))
+            .on_click(cx, move |this, _w, cx| {
+                this.help = (this.help != Some(id)).then_some(id);
+                cx.notify();
+            })
+            .into_any_element()
+    }
+
+    fn help_text(palette: Palette, text: T) -> AnyElement {
+        div()
+            .font(font_ui(12.0))
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .text_color(palette.weak)
+            .child(text.get().to_string())
+            .into_any_element()
+    }
+
     fn switch_row(
         &mut self,
         palette: Palette,
@@ -3686,14 +3848,25 @@ impl FlyoutView {
         on_click: impl Fn(&mut FlyoutView, &mut Window, &mut Context<FlyoutView>) + 'static,
     ) -> AnyElement {
         let focus = self.focus_for(id, cx);
+        let switch = Switch::new(palette, id, label, value).focus(focus).on_click(cx, on_click);
+        let (help_id, help) = match id {
+            "kamerton-set-log" => ("scale-help", T::ScaleHelp),
+            "kamerton-rule-duck" => ("duck-help", T::DuckHelp),
+            _ => return div().py(px(2.0)).child(switch).into_any_element(),
+        };
         div()
             .py(px(2.0))
             .child(
-                Switch::new(palette, id, label, value)
-                    .label(label.to_string())
-                    .focus(focus)
-                    .on_click(cx, move |this, window, cx| on_click(this, window, cx)),
+                div().relative().child(switch).child(
+                    div()
+                        .absolute()
+                        .right(px(42.0))
+                        .top(px(0.0))
+                        .occlude()
+                        .child(self.info_button(palette, help_id, label, cx)),
+                ),
             )
+            .when(self.help == Some(help_id), |el| el.child(Self::help_text(palette, help)))
             .into_any_element()
     }
 
@@ -3931,14 +4104,14 @@ impl FlyoutView {
             if text.chars().count() > 110 {
                 text = text.chars().take(109).collect::<String>() + "…";
             }
-            col = col.child(div().font(font_ui(11.5)).text_size(px(11.5)).text_color(palette.faint).child(text));
+            col = col.child(div().font(font_ui(12.0)).text_size(px(12.0)).text_color(palette.weak).child(text));
         }
         if crate::config::portable_dir().is_some() {
             col = col.child(
                 div()
                     .font(font_ui(11.5))
                     .text_size(px(11.5))
-                    .text_color(palette.faint)
+                    .text_color(palette.weak)
                     .child(T::Portable.get().to_string()),
             );
         }
@@ -4020,6 +4193,7 @@ impl FlyoutView {
         for (i, (page, text, icon)) in tiles.into_iter().enumerate() {
             let id = ["kamerton-nav-hotkeys", "kamerton-nav-profiles", "kamerton-nav-rules"][i];
             let focus = self.focus_for(id, cx);
+            self.register_activation(id, move |this, window, cx| this.open_settings_child(page, window, cx));
             row = row.child(
                 div()
                     .id(id)
@@ -4047,22 +4221,26 @@ impl FlyoutView {
                             .text_color(palette.text)
                             .child(div().truncate().child(text.to_string())),
                     )
-                    .on_click(cx.listener(move |this, _e: &anvil_gpui::gpui::ClickEvent, _w, cx| {
-                        this.page = page;
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _e: &anvil_gpui::gpui::ClickEvent, w, cx| {
+                        this.open_settings_child(page, w, cx);
                     })),
             );
         }
         row.into_any_element()
     }
 
+    fn open_settings_child(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.from_settings = true;
+        self.page = page;
+        self.help = None;
+        self.focus_for("root", cx).focus(window, cx);
+        cx.notify();
+    }
+
     fn settings_page(&mut self, palette: Palette, scale: f32, cx: &mut Context<Self>) -> AnyElement {
         let st = self.shared.settings.lock().unwrap().clone();
         let mut col = div().flex().flex_col();
-        col = col.child(self.page_header(palette, T::Settings.get(), "kamerton-settings-back", cx, |this, _w, cx| {
-            this.page = Page::Mixer;
-            cx.notify();
-        }));
+        col = col.child(self.page_header(palette, T::Settings.get(), "kamerton-settings-back", cx));
         col = col.child(div().h(px(6.0)).flex_none());
         let tray_color = st.tray_color;
         col = col.child(self.about_card(palette, tray_color, scale, cx));
@@ -4104,12 +4282,13 @@ impl FlyoutView {
                         "kamerton-settings-theme",
                         T::Theme.get(),
                         vec![
-                            SegmentedOption::new(ThemePref::System, T::ThemeSystem.get()).icon(Icon::Monitor),
-                            SegmentedOption::new(ThemePref::Light, T::ThemeLight.get()).icon(Icon::Sun),
-                            SegmentedOption::new(ThemePref::Dark, T::ThemeDark.get()).icon(Icon::Moon),
+                            SegmentedOption::new(ThemePref::System, T::ThemeSystem.get()),
+                            SegmentedOption::new(ThemePref::Light, T::ThemeLight.get()),
+                            SegmentedOption::new(ThemePref::Dark, T::ThemeDark.get()),
                         ],
                         st.theme,
                     )
+                    .full(true)
                     .available_width(SEGMENTED_W)
                     .focus_handles(focus)
                     .on_change(cx, |this, pref, _w, cx| {
@@ -4135,12 +4314,13 @@ impl FlyoutView {
                         "kamerton-settings-lang",
                         T::Language.get(),
                         vec![
-                            SegmentedOption::new(LangPref::System, T::ThemeSystem.get()).icon(Icon::Monitor),
+                            SegmentedOption::new(LangPref::System, T::ThemeSystem.get()),
                             SegmentedOption::new(LangPref::Ru, "Русский"),
                             SegmentedOption::new(LangPref::En, "English"),
                         ],
                         st.lang,
                     )
+                    .full(true)
                     .available_width(SEGMENTED_W)
                     .focus_handles(focus)
                     .on_change(cx, |this, pref, _w, cx| {
@@ -4615,11 +4795,7 @@ impl FlyoutView {
     fn hotkeys_page(&mut self, palette: Palette, snapshot: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
         let settings = self.shared.settings.lock().unwrap().clone();
         let mut col = div().flex().flex_col();
-        col = col.child(self.page_header(palette, T::Hotkeys.get(), "kamerton-hotkeys-back", cx, |this, _w, cx| {
-            this.stop_capture();
-            this.page = Page::Mixer;
-            cx.notify();
-        }));
+        col = col.child(self.page_header(palette, T::Hotkeys.get(), "kamerton-hotkeys-back", cx));
         col = col.child(div().h(px(6.0)).flex_none());
         let tab_idx = match self.hotkeys_tab {
             HotkeyTab::General => 0,
@@ -4769,7 +4945,7 @@ impl FlyoutView {
             Some(Conflict::Duplicate) => (T::DuplicateHotkey.get(), palette.danger),
             Some(Conflict::Unavailable) => (T::UnavailableHotkey.get(), palette.danger),
             Some(Conflict::Invalid) => (T::InvalidHotkey.get(), palette.danger),
-            None => (T::HotkeysHint.get(), palette.faint),
+            None => (T::HotkeysHint.get(), palette.weak),
         };
         col = col.child(div().font(font_ui(11.5)).text_size(px(11.5)).text_color(color).child(hint.to_string()));
         if self.shared.hotkey_free.lock().unwrap().values().any(|free| !free) {
@@ -4785,7 +4961,7 @@ impl FlyoutView {
                         div()
                             .font(font_ui(11.5))
                             .text_size(px(11.5))
-                            .text_color(palette.faint)
+                            .text_color(palette.weak)
                             .child(T::Taken.get().to_string()),
                     ),
             );
@@ -4839,11 +5015,7 @@ impl FlyoutView {
     ) -> AnyElement {
         let st = self.shared.settings.lock().unwrap().clone();
         let mut col = div().flex().flex_col();
-        col = col.child(self.page_header(palette, T::Profiles.get(), "kamerton-profiles-back", cx, |this, _w, cx| {
-            this.page = Page::Mixer;
-            this.deleting = None;
-            cx.notify();
-        }));
+        col = col.child(self.page_header(palette, T::Profiles.get(), "kamerton-profiles-back", cx));
         col = col.child(div().h(px(6.0)).flex_none());
         let tab_idx = if self.profiles_tab == ProfilesTab::List { 1 } else { 0 };
         col = col.child(self.tab_bar(
@@ -4911,6 +5083,7 @@ impl FlyoutView {
                             .font(font_ui(13.0))
                             .text_size(px(13.0))
                             .text_color(palette.weak)
+                            .pb(px(8.0))
                             .child(T::NoProfiles.get().to_string()),
                     );
                 }
@@ -5057,11 +5230,7 @@ impl FlyoutView {
     fn rules_page(&mut self, palette: Palette, snapshot: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
         let st = self.shared.settings.lock().unwrap().clone();
         let mut col = div().flex().flex_col();
-        col = col.child(self.page_header(palette, T::Rules.get(), "kamerton-rules-back", cx, |this, _w, cx| {
-            this.page = Page::Mixer;
-            this.deleting = None;
-            cx.notify();
-        }));
+        col = col.child(self.page_header(palette, T::Rules.get(), "kamerton-rules-back", cx));
         col = col.child(div().h(px(6.0)).flex_none());
         let running = rules::running_apps(snapshot);
         let app_name_of = |exe: &str| -> String {
@@ -5425,14 +5594,9 @@ impl FlyoutView {
                             },
                         ));
                     }
-                    body = body.child(
-                        div()
-                            .pt(px(6.0))
-                            .font(font_ui(13.0))
-                            .text_size(px(13.0))
-                            .text_color(palette.weak)
-                            .child(T::DuckNote.get().to_string()),
-                    );
+                    if self.help != Some("duck-help") {
+                        body = body.child(div().pt(px(6.0)).child(Self::help_text(palette, T::DuckNote)));
+                    }
                 }
             }
             RulesTab::Apps => {
@@ -5442,6 +5606,7 @@ impl FlyoutView {
                             .font(font_ui(13.0))
                             .text_size(px(13.0))
                             .text_color(palette.weak)
+                            .pb(px(8.0))
                             .child(T::NoRules.get().to_string()),
                     );
                 }
@@ -5863,8 +6028,19 @@ impl Render for FlyoutView {
             let dt = self.last_frame.elapsed().as_secs_f32();
             self.last_frame = Instant::now();
             let forced = std::env::var_os("KAMERTON_EXPAND").is_some();
+            let focused = if window.last_input_was_keyboard()
+                && let Some(Target::App(k)) = self.focused_slider_target(window, cx)
+            {
+                Some(key_id(&k))
+            } else {
+                None
+            };
             for (key, prog) in self.expand_progress.iter_mut() {
-                let want = if forced || self.expand_hover.as_deref() == Some(key.as_str()) { 1.0 } else { 0.0 };
+                let want = if forced || self.expand_hover.as_ref() == Some(key) || focused.as_ref() == Some(key) {
+                    1.0
+                } else {
+                    0.0
+                };
                 let step = dt / 0.2;
                 *prog = if *prog < want { (*prog + step).min(want) } else { (*prog - step).max(want) };
             }
@@ -6018,7 +6194,7 @@ impl Render for FlyoutView {
             let still = !anvil_gpui::motion::animations_enabled();
             self.about.scene.wants_frames(now, still)
         };
-        if self.slide.is_some() || expanding || about_anim {
+        if self.slide.is_some() || expanding || about_anim || (self.row_extra_next - self.row_extra).abs() > 0.01 {
             window.request_animation_frame();
         }
         root.into_any_element()
@@ -6075,6 +6251,35 @@ mod tests {
         let ins = DIVIDER + HEADER_ROW + (ITEM_ROW + ITEM_GAP) + DIVIDER + MIXER_HEADER + EMPTY_ROW;
         assert_eq!(content_height(&s, true), TOP + outs + ins + BOTTOM + FOOTER);
         assert_eq!(content_height(&Snapshot::default(), true), TOP + EMPTY_ROW + BOTTOM + FOOTER);
+    }
+
+    #[test]
+    fn route_labels_preserve_models_and_unicode() {
+        let devices =
+            [dev("Headphones (WH-1000XM4 Stereo)", false, 1), dev("Headphones (WH-1000XM5 Stereo)", false, 1)];
+        for (d, expected) in devices.iter().zip(["WH-1000XM4", "WH-1000XM5"]) {
+            assert_eq!(route_label(&d.name, &devices, Flow::Render), expected);
+        }
+        let pair = [dev("Устройство А в большой комнате", false, 1), dev("Устройство Б в большой комнате", false, 1)];
+        assert_ne!(route_label(&pair[0].name, &pair, Flow::Render), route_label(&pair[1].name, &pair, Flow::Render));
+        assert_eq!(route_label("Аудио", &[], Flow::Render), "Аудио");
+    }
+
+    #[test]
+    fn explanations_have_readable_contrast() {
+        for dark in [true, false] {
+            let p = Palette::new(dark, anvil_gpui::Accent::BLUE);
+            assert!(anvil_gpui::palette::contrast_ratio(p.weak, p.card) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn dropdown_navigation_stays_in_bounds() {
+        assert_eq!(dropdown_step(0, 0, true), None);
+        assert_eq!(dropdown_step(0, 48, false), Some(0));
+        assert_eq!(dropdown_step(10, 48, true), Some(11));
+        assert_eq!(dropdown_step(47, 48, true), Some(47));
+        assert_eq!(dropdown_step(20, 2, false), Some(1));
     }
 
     #[test]

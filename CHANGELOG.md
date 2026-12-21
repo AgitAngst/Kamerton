@@ -3,6 +3,19 @@
 All notable changes to Kamerton are documented here.
 Versions before 1.5.0 are on the GitHub Releases page (release notes of each tag).
 
+## 1.6.0 — Unreleased
+
+- Show compact device names beside routed apps. Similar headphone models remain distinguishable
+  before hovering. Tab to the app slider to reveal the longer name.
+- Open an app's context menu with Shift+F10 on its slider. Escape now follows the Back button
+  through settings pages and closes the flyout from the main view.
+- Navigate dropdowns with Up and Down, commit with Enter or Space, and cancel with Escape.
+  Position each list at its own field and restore focus when the list closes.
+- Add inline help for app routing, the logarithmic volume scale and ducking in Russian and English.
+- Align appearance controls and shorten the icon color label. Increase contrast for update details,
+  portable mode and hotkey instructions. Separate empty-state text from profile and rule actions.
+- Use the recording-specific empty state for microphones in the standalone mixer.
+
 ## 1.5.1 — 2026-12-21
 
 - Removed: the decorative corner glints on the flyout and mixer windows.

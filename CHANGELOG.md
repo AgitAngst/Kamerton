@@ -3,6 +3,23 @@
 All notable changes to Kamerton are documented here.
 Versions before 1.5.0 are on the GitHub Releases page (release notes of each tag).
 
+## 1.5.1 — 2026-12-21
+
+- Removed: the decorative corner glints on the flyout and mixer windows
+  (owner, 2026-12-21: not needed). The windows keep their normal rounded
+  corners; window backgrounds stay transparent, so outside the arc the
+  desktop shows through instead of the white D3D `Opaque` corners.
+- Fixed: a white square patch outside the bottom rounded corners of the
+  flyout (devices + apps page). The footer strip's background was painted
+  square and GPUI's `overflow_hidden` clip is rectangular, so the strip
+  leaked past the root's rounded corners on both bottom sides. The footer
+  background is now painted by a canvas along a path with bottom corner
+  radii (window radius minus the root border), so the strip itself follows
+  the arc. Verified on real tray and standalone windows over a solid
+  backing in both themes, cropped strictly to the client area: pixels
+  outside all four arcs match the backing, inside pixels follow the footer
+  and card colours.
+
 ## 1.5.0 — 2026-12-21
 
 The window was ported from egui (the `anvil-d3d` crate) to GPUI 0.3.0

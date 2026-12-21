@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 
 use anvil_gpui::gpui::prelude::*;
 use anvil_gpui::gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, ElementId, Entity, FocusHandle, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, RenderImage,
-    Rgba, ScrollHandle, SharedString, Subscription, Window, canvas, div, img, point, px,
+    AnyElement, App, Bounds, Context, CursorStyle, ElementId, Entity, FocusHandle, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, RenderImage, Rgba,
+    ScrollHandle, SharedString, Subscription, Window, canvas, div, img, point, px,
 };
 use anvil_gpui::{
     Button, Icon, IconButton, Menu, MenuAlign, MenuEntry, MenuItem, MenuScrim, MenuState, Palette, Segmented,
@@ -186,49 +186,36 @@ fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> anvil
     move |_window, cx| cx.new(|_| TipView(text.clone())).into()
 }
 
-/// Уголки основного окна и микшера: короткий серебристо-белый волосный блик по дуге
-/// каждого скругления — 1 логический px толщиной и 15 px вдоль дуги (решение владельца,
-/// 21.12.2026: «очень тонкие и маленькие», затем длина 15 px; заливки, двойного контура
-/// и длинных плеч нет). Путь только штрихом и не замыкается — хорды с заливкой у GPUI
-/// Path не возникает. Один canvas поверх корня; содержимое (отступы ≥16) не перекрывает,
-/// размер и hit-test не меняет (у canvas нет обработчиков мыши), кадров не прибавляет.
-/// В высоком контрасте — без декора. У плашки громкости уголков нет (отдельный путь).
-fn corner_plates(palette: Palette) -> AnyElement {
-    if crate::contrast::active() {
-        return div().into_any_element();
-    }
-    // Только цвета палитры набора: серебристо-белый блик — text поверх фона с прозрачностью.
-    let glint_c: Hsla =
-        if palette.dark { palette.text.opacity(0.95).into() } else { palette.text.opacity(0.32).into() };
+/// Фон полосы внизу всплывающего окна — один корневой канвас под содержимым:
+/// квадратный `bg` футера выходил за нижние скругления корня (overflow у GPUI
+/// прямоугольный, регион окна поверхность DComp не режет). Контур полосы —
+/// прямоугольник с нижними радиусами RADIUS_WINDOW минус рамка корня 1 px.
+/// Канвас внутри самого футера ломал раскладку корня (пропадал заголовок
+/// первой секции) — поэтому на уровне корня, первым ребёнком.
+fn footer_backdrop(palette: Palette) -> AnyElement {
+    let bg = palette.bg;
     canvas(
         move |_, _, _| (),
         move |bounds, _window, window, _cx| {
             let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-            let r = sizes::RADIUS_WINDOW;
-            // Точка левого-верхнего кадра в углу окна (sx, sy).
-            let at = |x: f32, y: f32, sx: f32, sy: f32| {
-                point(px(if sx > 0.0 { x } else { w - x }), px(if sy > 0.0 { y } else { h - y }))
-            };
-            // Радиус блика от центра дуги угла (r=12): 10.2 — на 1,8 px внутри кромки окна;
-            // размах по диагонали: дуга ровно 15 логических px (15 / 10.2 рад), 8 отрезков.
-            // Концы при r=12 остаются внутри силуэта (≥1,8 px от обоих краёв).
-            let rad = r - 1.8;
-            let half = 7.5 / rad;
-            let mid = -3.0 * std::f32::consts::FRAC_PI_4;
-            for (sx, sy) in [(1.0f32, 1.0f32), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
-                let mut line = PathBuilder::stroke(px(1.0));
-                for k in 0..=8 {
-                    let a = mid - half + 2.0 * half * k as f32 / 8.0;
-                    let p = at(r + rad * a.cos(), r + rad * a.sin(), sx, sy);
-                    if k == 0 {
-                        line.move_to(p);
-                    } else {
-                        line.line_to(p);
-                    }
-                }
-                if let Ok(path) = line.build() {
-                    window.paint_path(path, glint_c);
-                }
+            let r = sizes::RADIUS_WINDOW - 1.0;
+            let top = h - FOOTER;
+            let mut path = PathBuilder::fill();
+            path.move_to(point(px(0.0), px(top)));
+            path.line_to(point(px(w), px(top)));
+            path.line_to(point(px(w), px(h - r)));
+            for k in 1..=6 {
+                let a = std::f32::consts::FRAC_PI_2 * k as f32 / 6.0;
+                path.line_to(point(px(w - r + r * a.cos()), px(h - r + r * a.sin())));
+            }
+            path.line_to(point(px(r), px(h)));
+            for k in 1..=6 {
+                let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_2 * k as f32 / 6.0;
+                path.line_to(point(px(r + r * a.cos()), px(h - r + r * a.sin())));
+            }
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, bg);
             }
         },
     )
@@ -2343,7 +2330,6 @@ impl FlyoutView {
         div()
             .h(px(FOOTER))
             .flex_none()
-            .bg(palette.bg)
             .border_t_1()
             .border_color(palette.border)
             .px(px(PAD_X))
@@ -3348,8 +3334,7 @@ impl FlyoutView {
                     .child(inner),
             )
             .child(self.drag_overlay(palette, window, cx))
-            .child(self.menu_overlay(palette, window, cx))
-            .child(corner_plates(palette));
+            .child(self.menu_overlay(palette, window, cx));
         self.frames += 1;
         if snapping && self.frames >= 10 {
             sys::cloak(self.hwnd, false);
@@ -5990,6 +5975,7 @@ impl Render for FlyoutView {
                 ));
             }
             root = root
+                .child(footer_backdrop(palette))
                 .child(
                     div()
                         .id("kamerton-body-scroll")
@@ -6005,8 +5991,7 @@ impl Render for FlyoutView {
         root = root
             .child(self.drag_overlay(palette, window, cx))
             .child(self.dropdown_overlay(palette, window, cx))
-            .child(self.menu_overlay(palette, window, cx))
-            .child(corner_plates(palette));
+            .child(self.menu_overlay(palette, window, cx));
 
         // После кадра: снять плащ / спрятать прогрев / снимок.
         let snapping = std::env::var_os("KAMERTON_SNAP").is_some();

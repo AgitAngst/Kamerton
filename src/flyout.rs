@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 
 use anvil_gpui::gpui::prelude::*;
 use anvil_gpui::gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, ElementId, Entity, FocusHandle, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, Rgba, ScrollHandle,
-    SharedString, Subscription, Window, div, img, point, px,
+    AnyElement, App, Bounds, Context, CursorStyle, ElementId, Entity, FocusHandle, Hsla, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, RenderImage,
+    Rgba, ScrollHandle, SharedString, Subscription, Window, canvas, div, img, point, px,
 };
 use anvil_gpui::{
     Button, Icon, IconButton, Menu, MenuAlign, MenuEntry, MenuItem, MenuScrim, MenuState, Palette, Segmented,
@@ -186,6 +186,77 @@ fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> anvil
     move |_window, cx| cx.new(|_| TipView(text.clone())).into()
 }
 
+/// Металлические уголки основного окна и микшера: декоративные накладки по дуге скругления
+/// в четырёх углах (блик по середине полосы и затенённая внутренняя кромка; решение владельца,
+/// 21.12.2026). Один canvas поверх корня, но только в полосе ≤5 px от краёв и ≤26 px вдоль них —
+/// содержимое (отступы ≥16, шапка от y=10, строки списка ниже) не перекрывает, размер и hit-test
+/// не меняет (у canvas нет обработчиков мыши), кадров не прибавляет. В высоком контрасте — без
+/// декора. У плашки громкости уголков нет (она рисуется отдельным путём, сюда не попадает).
+fn corner_plates(palette: Palette) -> AnyElement {
+    if crate::contrast::active() {
+        return div().into_any_element();
+    }
+    // Только цвета палитры набора: серебро — текст поверх фона с прозрачностью (в обеих темах
+    // блик читается на своей накладке, кромка — темнее её).
+    let (plate_c, glint_c, edge_c): (Hsla, Hsla, Hsla) = if palette.dark {
+        (palette.text.opacity(0.20).into(), palette.text.opacity(0.65).into(), palette.bg.opacity(0.60).into())
+    } else {
+        (palette.text.opacity(0.08).into(), palette.text.opacity(0.28).into(), palette.text.opacity(0.16).into())
+    };
+    canvas(
+        move |_, _, _| (),
+        move |bounds, _window, window, _cx| {
+            let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            let r = sizes::RADIUS_WINDOW;
+            // Точка левого-верхнего кадра (сторона 26) в углу окна (sx, sy).
+            let at = |x: f32, y: f32, sx: f32, sy: f32| {
+                point(px(if sx > 0.0 { x } else { w - x }), px(if sy > 0.0 { y } else { h - y }))
+            };
+            for (sx, sy) in [(1.0f32, 1.0f32), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+                // Накладка одним замкнутым контуром: внешняя дуга r=11.2, внутренняя r=7.4,
+                // плечи вдоль обоих краёв до 26 px (дуги по 6 отрезков, как в `icons`).
+                let mut fill = PathBuilder::fill();
+                fill.move_to(at(26.0, 0.8, sx, sy));
+                fill.line_to(at(r, 0.8, sx, sy));
+                for k in 1..=6 {
+                    let a = -std::f32::consts::FRAC_PI_2 - std::f32::consts::FRAC_PI_2 * k as f32 / 6.0;
+                    fill.line_to(at(r + 11.2 * a.cos(), r + 11.2 * a.sin(), sx, sy));
+                }
+                fill.line_to(at(0.8, 26.0, sx, sy));
+                fill.line_to(at(4.6, 26.0, sx, sy));
+                fill.line_to(at(4.6, r, sx, sy));
+                for k in 1..=6 {
+                    let a = std::f32::consts::PI - std::f32::consts::FRAC_PI_2 * k as f32 / 6.0;
+                    fill.line_to(at(r + 7.4 * a.cos(), r + 7.4 * a.sin(), sx, sy));
+                }
+                fill.line_to(at(26.0, 4.6, sx, sy));
+                fill.close();
+                if let Ok(path) = fill.build() {
+                    window.paint_path(path, plate_c);
+                }
+                // Блик по середине полосы (r=9.3) и затенённая внутренняя кромка (r=7.4).
+                for (rad, width, color) in [(9.3f32, 1.1f32, glint_c), (7.4, 1.0, edge_c)] {
+                    let dock = r - rad;
+                    let mut line = PathBuilder::stroke(px(width));
+                    line.move_to(at(25.0, dock, sx, sy));
+                    line.line_to(at(r, dock, sx, sy));
+                    for k in 1..=6 {
+                        let a = -std::f32::consts::FRAC_PI_2 - std::f32::consts::FRAC_PI_2 * k as f32 / 6.0;
+                        line.line_to(at(r + rad * a.cos(), r + rad * a.sin(), sx, sy));
+                    }
+                    line.line_to(at(dock, 25.0, sx, sy));
+                    if let Ok(path) = line.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
 impl Future for GateWait {
     type Output = ();
 
@@ -299,6 +370,10 @@ pub struct Shared {
     close: AtomicBool,
     exiting: AtomicBool,
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// Отдельные ворота создания окна трея: просьба показать окно при hwnd=0
+    /// (окно ещё не создано) будит задачу приложения, а не задачу вида —
+    /// у общих ворот один слот waker, гонка потеряла бы пробуждение.
+    window_gate: Arc<Gate>,
     /// Настройки — общие у окна (пишет) и трея (горячие клавиши).
     pub settings: Mutex<Settings>,
     /// Зарегистрировалось ли сочетание: ключ — строка из `settings.txt` (`hotkey.louder`, …).
@@ -326,6 +401,7 @@ impl Shared {
             close: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
             wake,
+            window_gate: Gate::new(),
             settings: Mutex::new(settings),
             hotkey_free: Mutex::new(HashMap::new()),
             hotkey_edit: Mutex::default(),
@@ -354,10 +430,14 @@ impl Shared {
         }
         *self.osd.lock().unwrap() = Some(OsdInfo { anchor, volume, muted, name, until: Instant::now() + OSD_SHOW });
         if self.state.compare_exchange(HIDDEN, OSD, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            // Окна ещё может не быть (hwnd=0): просьбу подберёт задача создания окна.
             let hwnd = self.hwnd.load(Ordering::SeqCst);
-            sys::show_noactivate(hwnd);
-            sys::invalidate(hwnd);
+            if hwnd != 0 {
+                sys::show_noactivate(hwnd);
+                sys::invalidate(hwnd);
+            }
         }
+        self.window_gate.open();
         (self.wake)();
     }
 
@@ -371,7 +451,30 @@ impl Shared {
     pub fn request_close(&self) {
         self.close.store(true, Ordering::SeqCst);
         (self.wake)();
-        sys::invalidate(self.hwnd());
+        let hwnd = self.hwnd();
+        if hwnd != 0 {
+            sys::invalidate(hwnd);
+        }
+    }
+
+    /// Окно уже создано с этим hwnd (ленивое создание окна трея).
+    pub fn set_hwnd(&self, hwnd: isize) {
+        self.hwnd.store(hwnd, Ordering::SeqCst);
+    }
+
+    /// Есть просьба, ради которой нужно (или было нужно) окно: открытие или плашка.
+    pub fn wants_window(&self) -> bool {
+        self.pending.lock().unwrap().is_some() || self.osd.lock().unwrap().is_some()
+    }
+
+    /// «Выход» уже выбран.
+    pub fn is_exiting(&self) -> bool {
+        self.exiting.load(Ordering::SeqCst)
+    }
+
+    /// Ворота создания окна (задача приложения в `run_tray`).
+    pub fn window_gate(&self) -> Arc<Gate> {
+        Arc::clone(&self.window_gate)
     }
 
     pub fn is_open(&self) -> bool {
@@ -428,16 +531,27 @@ impl Shared {
         *self.osd.lock().unwrap() = None;
         *self.pending.lock().unwrap() = Some((anchor, by_click));
         self.state.store(OPENING, Ordering::SeqCst);
+        // Окна ещё может не быть (hwnd=0, ленивое создание): показ сделает
+        // строитель окна, здесь только просьба и пробуждения.
         let hwnd = self.hwnd.load(Ordering::SeqCst);
-        sys::show_noactivate(hwnd);
-        sys::invalidate(hwnd);
+        if hwnd != 0 {
+            sys::show_noactivate(hwnd);
+            sys::invalidate(hwnd);
+        }
+        self.window_gate.open();
         (self.wake)();
     }
 
     /// «Выход» из меню трея: закрыть окно по-настоящему (обычно закрытие его только прячет).
+    /// Окна ещё может не быть: тогда будим задачу приложения — она выйдет явно.
     pub fn exit(&self) {
         self.exiting.store(true, Ordering::SeqCst);
-        sys::post_close(self.hwnd.load(Ordering::SeqCst));
+        let hwnd = self.hwnd.load(Ordering::SeqCst);
+        if hwnd != 0 {
+            sys::post_close(hwnd);
+        }
+        self.window_gate.open();
+        (self.wake)();
     }
 }
 
@@ -3232,7 +3346,8 @@ impl FlyoutView {
                     .child(inner),
             )
             .child(self.drag_overlay(palette, window, cx))
-            .child(self.menu_overlay(palette, window, cx));
+            .child(self.menu_overlay(palette, window, cx))
+            .child(corner_plates(palette));
         self.frames += 1;
         if snapping && self.frames >= 10 {
             sys::cloak(self.hwnd, false);
@@ -5888,7 +6003,8 @@ impl Render for FlyoutView {
         root = root
             .child(self.drag_overlay(palette, window, cx))
             .child(self.dropdown_overlay(palette, window, cx))
-            .child(self.menu_overlay(palette, window, cx));
+            .child(self.menu_overlay(palette, window, cx))
+            .child(corner_plates(palette));
 
         // После кадра: снять плащ / спрятать прогрев / снимок.
         let snapping = std::env::var_os("KAMERTON_SNAP").is_some();

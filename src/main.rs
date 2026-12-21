@@ -181,7 +181,8 @@ fn install_crash_log() {
 }
 
 use anvil_gpui::gpui::{
-    App, AppContext, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
+    App, AppContext, Bounds, QuitMode, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions, point,
+    px, size,
 };
 
 /// Параметры всплывающего окна: без рамки и изменения размера, поверх всех, без кнопки на панели
@@ -200,6 +201,10 @@ fn popup_options(show: bool) -> WindowOptions {
         focus: false,
         show,
         is_resizable: false,
+        // Прозрачный фон окна: при Opaque (по умолчанию) GPUI/D3D11 чистит поверхность белым,
+        // и углы вне дуги корня (r=12) остаются белыми — регион окна поверхность DirectComposition
+        // не обрезает. Прозрачность ставит SetWindowCompositionAttribute(2): снаружи — подложка.
+        window_background: WindowBackgroundAppearance::Transparent,
         // Без минимума: плашка уже окна (260×56) — GPUI иначе клампит программный resize.
         ..Default::default()
     }
@@ -249,35 +254,71 @@ fn run_tray() -> Result<(), String> {
         wake_gate.open();
     })
     .map_err(|e| e.to_string())?;
-    // Окно микшера живёт в этом же процессе с самого старта (спрятано под плащом): по щелчку оно
-    // только встаёт на место и проявляется.
+    // Окно трея создаётся лениво, по первому требованию (щелчок, показ, плашка):
+    // предсоздание скрытого окна при старте грузило D3D/DirectWrite и полный первый
+    // кадр в покой трея (~37 МБ private; профиль gpui-tray-memory). До создания
+    // окна процесс держит значок, звук, IPC и обновления; hwnd у Shared — пока 0.
+    let shared_wake = gate.clone();
+    let shared = std::sync::Arc::new(flyout::Shared::new(std::sync::Arc::new(move || shared_wake.open()), 0));
     let trace = std::env::var_os("KAMERTON_TRACE").is_some();
+    let repaint_gate = gate.clone();
+    update::init(move || {
+        if trace && let Some(u) = update::get() {
+            eprintln!("trace: update {:?}", u.state());
+        }
+        repaint_gate.open();
+    });
+    tray::start(audio.control(), shared.clone());
+    ipc::start(audio.control(), shared.clone());
+    let window_gate = shared.window_gate();
     anvil_gpui::application().with_quit_mode(QuitMode::Explicit).run(move |cx| {
         anvil_gpui::install(cx, &kit);
-        let opening = cx.open_window(popup_options(false), move |window, cx| {
-            let _ = anvil_gpui::set_always_on_top(window, true);
-            let _ = anvil_gpui::set_skip_taskbar(window, true);
-            let hwnd = anvil_gpui::taskbar::window_handle(window).unwrap_or(0);
-            let wake_gate = gate.clone();
-            let shared = std::sync::Arc::new(flyout::Shared::new(std::sync::Arc::new(move || wake_gate.open()), hwnd));
-            let repaint_gate = gate.clone();
-            update::init(move || {
-                if trace && let Some(u) = update::get() {
-                    // trace захвачен копией bool в замыкание выше
-                    eprintln!("trace: update {:?}", u.state());
-                }
-                repaint_gate.open();
-            });
-            tray::start(audio.control(), shared.clone());
-            ipc::start(audio.control(), shared.clone());
-            let view = cx.new(|_cx| flyout::FlyoutView::in_tray(audio, &snapshot, shared, gate.clone()));
-            wire_close(window, cx, &view);
-            view
-        });
+        let shared = shared.clone();
         cx.spawn(async move |cx| {
-            if let Err(error) = opening.await {
-                eprintln!("window: {error}");
-                cx.update(|cx| cx.quit());
+            let mut created = false;
+            let mut audio = Some(audio);
+            let mut snapshot = Some(snapshot);
+            loop {
+                window_gate.wait().await;
+                if shared.is_exiting() && !created {
+                    cx.update(|cx| cx.quit());
+                    break;
+                }
+                if created || !shared.wants_window() {
+                    continue;
+                }
+                created = true;
+                let view_shared = shared.clone();
+                let view_gate = gate.clone();
+                let audio = audio.take().expect("window created once");
+                let snapshot = snapshot.take().expect("window created once");
+                let opening = cx.open_window(popup_options(false), move |window, cx| {
+                    let _ = anvil_gpui::set_always_on_top(window, true);
+                    let _ = anvil_gpui::set_skip_taskbar(window, true);
+                    let hwnd = anvil_gpui::taskbar::window_handle(window).unwrap_or(0);
+                    view_shared.set_hwnd(hwnd);
+                    // Просьба открытия/плашки пришла до окна: показать под плащом
+                    // (его снимет первый кадр вида), как делал Shared::open.
+                    if view_shared.wants_window() {
+                        sys::show_noactivate(hwnd);
+                        sys::invalidate(hwnd);
+                    }
+                    let view = cx.new(|_cx| flyout::FlyoutView::in_tray(audio, &snapshot, view_shared, view_gate));
+                    wire_close(window, cx, &view);
+                    view
+                });
+                match opening.await {
+                    Ok(_) => {}
+                    Err(error) => {
+                        eprintln!("window: {error}");
+                        cx.update(|cx| cx.quit());
+                        break;
+                    }
+                }
+                if shared.is_exiting() {
+                    cx.update(|cx| cx.quit());
+                    break;
+                }
             }
         })
         .detach();
@@ -322,6 +363,8 @@ fn run_mixer() -> Result<(), String> {
             focus: !snapping,
             show: true,
             is_resizable: false,
+            // Как у всплывающего окна: прозрачный фон, иначе углы вне дуги белые от D3D Opaque.
+            window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         };
         let opening = cx.open_window(options, move |window, cx| {

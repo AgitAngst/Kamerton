@@ -3,6 +3,28 @@
 All notable changes to Kamerton are documented here.
 Versions before 1.5.0 are on the GitHub Releases page (release notes of each tag).
 
+## Unreleased
+
+- Tray memory: the GPUI window is now created lazily, on the first request
+  (tray click, IPC show, volume OSD), instead of being pre-created hidden at
+  startup. Until then the tray process keeps no D3D/DirectWrite stack and draws
+  no warming frame: measured private bytes in the tray before the first open
+  dropped from 36.9–57.3 MB (512fdf5, same-period pairs) to 15.5 MB, below the
+  egui 1.4.1 figure of 27.8 MB. After the first open the resident set is the
+  same as before (paired runs within noise), the first open pays window
+  creation once (~0.14 s median vs ~0.07 s), warm opens are unchanged
+  (~13 ms), and no growth was measured over repeated open/hide cycles.
+  Numbers and method: `kamerton-scratch/reports/gpui-memory.md`,
+  `scripts/profile-gpui-memory.py`.
+- Window corners (owner, 2026-12-21): the flyout and the mixer window got
+  decorative light-metal corner plates along the rounded-corner arc in all
+  four corners — a highlight along the middle of the band and a shaded inner
+  edge, inside the window outline and clear of the content. Window
+  backgrounds are transparent now, so outside the arc the desktop shows
+  through instead of the white D3D `Opaque` corners. No plates on the volume
+  OSD or in high-contrast mode. Verified on real windows over a solid
+  backing in both themes (`kamerton-scratch/gpui/profile/corners6/`).
+
 ## 1.5.0 — 2026-12-21
 
 The window was ported from egui (the `anvil-d3d` crate) to GPUI 0.3.0

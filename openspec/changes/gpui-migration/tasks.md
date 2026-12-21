@@ -23,4 +23,4 @@
 
 - [x] 4.1 docs/README, usage, architecture, dev, ui-guideline, HANDOFF — по новому окну.
 - [x] 4.2 Версия 1.5.0 и английский ченджлог CHANGELOG.md.
-- [ ] 4.3 Отчёт в kamerton-scratch/reports/gpui.md; коммит в main так, как принято в проекте — без пуша, тега и CI.
+- [x] 4.3 Отчёт в kamerton-scratch/reports/gpui.md; коммит в main так, как принято в проекте — без пуша, тега и CI.

@@ -2,7 +2,8 @@
 // раз в минуту спрашивает, не пора ли (сама проверка — при запуске и раз в сутки, если включена);
 // управляют ею «Настройки → О программе» и меню значка.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anvil_update::{Config, State, Updater};
 
@@ -25,26 +26,31 @@ pub fn get() -> Option<&'static Updater> {
     UPDATER.get()
 }
 
-/// Настройки обновлений в виде, который понимает набор.
-pub fn common(s: &Settings) -> anvil_ui::CommonSettings {
-    anvil_ui::CommonSettings {
-        check_updates: s.check_updates,
-        prerelease: s.prerelease,
-        skip_version: s.skip_version.clone(),
-        ..Default::default()
-    }
-}
+/// Когда была последняя автоматическая проверка (при запуске — сразу).
+static LAST_AUTO: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Проверка при запуске и раз в сутки, если включена. Дёшево — звать по таймеру.
+/// `anvil-update` без UI-фичи `auto` не даёт: срок держим сами, как оболочка Anvil на GPUI.
 pub fn tick(s: &Settings) {
-    if let Some(u) = get() {
-        u.auto(&common(s));
+    if !s.check_updates {
+        return;
+    }
+    let Some(u) = get() else { return };
+    if matches!(u.state(), State::Checking | State::Downloading { .. } | State::Ready { .. }) {
+        return;
+    }
+    let mut last = LAST_AUTO.lock().unwrap();
+    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(24 * 60 * 60)) {
+        *last = Some(Instant::now());
+        drop(last);
+        u.check(s.prerelease, s.skip_version.as_deref(), false);
     }
 }
 
 /// Проверить сейчас (кнопка): пропущенную версию показать всё равно.
 pub fn check_now(s: &Settings) {
     if let Some(u) = get() {
+        *LAST_AUTO.lock().unwrap() = Some(Instant::now());
         u.check(s.prerelease, s.skip_version.as_deref(), true);
     }
 }

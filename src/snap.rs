@@ -58,12 +58,68 @@ pub fn png(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn save(path: &str, image: &eframe::egui::ColorImage) {
-    let rgba: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
-    let data = png(image.size[0], image.size[1], &rgba);
+pub fn save(path: &str, width: usize, height: usize, rgba: &[u8]) {
+    let data = png(width, height, rgba);
     match std::fs::File::create(path).and_then(|mut f| f.write_all(&data)) {
         Ok(()) => eprintln!("snapshot saved: {path}"),
         Err(e) => eprintln!("snapshot failed: {e}"),
+    }
+}
+
+/// Снимок окна в PNG: `PrintWindow` в битмап (работает и для окна за экранами),
+/// пиксели — через `GetDIBits`.
+#[cfg(windows)]
+pub fn window_png(hwnd: isize, path: &str) {
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+        DeleteObject, GetDC, GetDIBits, HBITMAP, HGDIOBJ, ReleaseDC, SelectObject,
+    };
+    use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+
+    unsafe {
+        let shot = (|| -> Option<()> {
+            let rect = crate::sys::window_rect(hwnd)?;
+            let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            let dc = GetDC(None);
+            let mem = CreateCompatibleDC(Some(dc));
+            let bmp: HBITMAP = CreateCompatibleBitmap(dc, w, h);
+            let old = SelectObject(mem, HGDIOBJ(bmp.0));
+            // PW_RENDERFULLCONTENT = 2: окно рисуется целиком, включая клиентскую область GPUI.
+            let painted = PrintWindow(crate::sys::hwnd(hwnd), mem, PRINT_WINDOW_FLAGS(2)).as_bool();
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            let lines = GetDIBits(mem, bmp, 0, h as u32, Some(bgra.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
+            let _ = SelectObject(mem, old);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(mem);
+            let _ = ReleaseDC(None, dc);
+            if !painted || lines == 0 {
+                return None;
+            }
+            let mut rgba = Vec::with_capacity(bgra.len());
+            for p in bgra.as_chunks::<4>().0 {
+                rgba.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+            }
+            save(path, w as usize, h as usize, &rgba);
+            Some(())
+        })();
+        if shot.is_none() {
+            eprintln!("snapshot failed: PrintWindow");
+        }
     }
 }
 

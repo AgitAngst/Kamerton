@@ -1,6 +1,6 @@
 [package]
 name = "kamerton"
-version = "1.4.1"
+version = "1.5.0"
 edition = "2024"
 description = "Tray volume mixer for Windows"
 license = "MIT"
@@ -11,25 +11,23 @@ name = "kamerton"
 path = "src/main.rs"
 
 [dependencies]
-# Общий вид семьи Anvil: палитра, шрифты, элементы, движение.
-anvil-ui = { git = "https://github.com/AgitAngst/Anvil", tag = "kit-v1.0.0" }
-anvil-update = { git = "https://github.com/AgitAngst/Anvil", tag = "kit-v1.0.0" }
-# Окно egui на Direct3D 11 без eframe — крейт набора (с 1.3.11; раньше своя копия: src/d3d.rs, src/shell.rs).
-anvil-d3d = { git = "https://github.com/AgitAngst/Anvil", tag = "kit-v1.0.0" }
-# eframe — только ради типов egui для набора anvil-ui; окно рисует крейт anvil-d3d (свой цикл и рисовальщик D3D11).
-eframe = "0.36.2"
-# Событие окна для медиа-клавиш (тот же winit, что у anvil-d3d).
-winit = "0.30.13"
+# Общий вид семьи Anvil на GPUI: палитра, шрифты, элементы, движение (с 1.5.0; раньше egui-набор kit-v*).
+anvil-gpui = { git = "https://github.com/AgitAngst/Anvil", tag = "gpui-kit-v0.2.0" }
+# Обновления без egui-интерфейса: состояние и установка — в anvil-update, вид рисует окно Kamerton.
+anvil-update = { git = "https://github.com/AgitAngst/Anvil", tag = "gpui-kit-v0.2.0", default-features = false }
 
 # Win32: Core Audio (COM), процессы, ресурсы версии файла, консоль, трей, окно, мониторы, значки.
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62.2"
+# Картинки значков GPUI (та же версия, что пинит anvil-gpui).
+image = { version = "=0.25.10", default-features = false }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",

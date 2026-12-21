@@ -2,11 +2,11 @@
 // (фон окна, текст, серый текст, выделение, ссылка), а не палитрой набора. Своих hex в интерфейсе нет:
 // цвета берутся из системы; образцы тем — только для проверки вида (`KAMERTON_CONTRAST=black|white`).
 //
-// С набора 0.9.0 программа подменяет палитру целиком (`anvil_ui::theme::set_palette_override`): виджеты набора и
+// Программа подменяет палитру GPUI-набора целиком (`set_palette_override`): виджеты набора и
 // «свои» части окна берут системные цвета из одной палитры (`palette`).
 
-use anvil_ui::{Palette, ThemeChoice};
-use eframe::egui::{self, Color32, Context};
+use anvil_gpui::gpui::{App, Rgba};
+use anvil_gpui::{Palette, ThemeChoice};
 
 /// Цвета системы при включённом высоком контрасте (RGB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,8 +21,8 @@ pub struct Sys {
     pub hotlight: [u8; 3],
 }
 
-fn c(v: [u8; 3]) -> Color32 {
-    Color32::from_rgb(v[0], v[1], v[2])
+fn c(v: [u8; 3]) -> Rgba {
+    anvil_gpui::gpui::rgb(((v[0] as u32) << 16) | ((v[1] as u32) << 8) | v[2] as u32)
 }
 
 /// Образцы тем высокого контраста для проверки вида. Это не точные цвета тем Windows, а похожие.
@@ -157,41 +157,44 @@ impl Sys {
     }
 }
 
-fn state_id() -> egui::Id {
-    egui::Id::new("kamerton-contrast")
-}
+/// Последний прочитанный контраст: `None` снаружи — ещё не читали.
+static KNOWN: std::sync::Mutex<Option<Option<Sys>>> = std::sync::Mutex::new(None);
 
-/// Включён ли высокий контраст в этом окне (по последнему `follow`).
-pub fn active(ctx: &Context) -> bool {
-    ctx.data(|d| d.get_temp::<Option<Sys>>(state_id())).flatten().is_some()
+/// Включён ли высокий контраст сейчас (по последнему `follow`).
+pub fn active() -> bool {
+    KNOWN.lock().unwrap().is_some_and(|s| s.is_some())
 }
 
 /// Палитра окна: у высокого контраста — системная (она же подменяет палитру набора), иначе — набора.
-pub fn palette(ctx: &Context) -> Palette {
-    Palette::of_ctx(ctx)
+pub fn palette(cx: &App, window: &anvil_gpui::gpui::Window) -> Palette {
+    anvil_gpui::current_palette(cx, window)
 }
 
 /// Звать каждый кадр: если высокий контраст включили или выключили, подменить палитру набора на системную (или снять
 /// подмену) и выбрать тёмную или светлую основу. `prefer` — тема из настроек, к ней возвращаемся, когда контраст выключен.
-pub fn follow(ctx: &Context, prefer: ThemeChoice) {
+pub fn follow(cx: &mut App, prefer: ThemeChoice) {
     let now = read();
-    let known = ctx.data(|d| d.get_temp::<Option<Sys>>(state_id())).flatten();
-    if now == known {
+    let mut known = KNOWN.lock().unwrap();
+    let changed = match *known {
+        None => true,
+        Some(k) => k != now,
+    };
+    if !changed {
         return;
     }
-    ctx.data_mut(|d| d.insert_temp(state_id(), now));
+    *known = Some(now);
+    drop(known);
     match now {
         Some(sys) => {
-            // Все виджеты набора берут палитру из подмены; стиль egui пересобирается из неё сам.
-            anvil_ui::theme::set_palette_override(ctx, Some(sys.palette()));
-            anvil_ui::choose(ctx, if sys.dark() { ThemeChoice::Dark } else { ThemeChoice::Light });
+            // Все виджеты набора берут палитру из подмены.
+            anvil_gpui::set_palette_override(cx, Some(sys.palette()));
+            anvil_gpui::choose(cx, if sys.dark() { ThemeChoice::Dark } else { ThemeChoice::Light });
         }
         None => {
-            anvil_ui::theme::set_palette_override(ctx, None);
-            anvil_ui::choose(ctx, prefer);
+            anvil_gpui::set_palette_override(cx, None);
+            anvil_gpui::choose(cx, prefer);
         }
     }
-    ctx.request_repaint();
 }
 
 #[cfg(test)]
@@ -220,7 +223,7 @@ mod tests {
     fn palette_uses_only_system_colors() {
         let s = sample("black").unwrap();
         let p = s.palette();
-        assert_eq!(p.bg, Color32::BLACK);
+        assert_eq!(p.bg, c([0, 0, 0]));
         assert_eq!(p.card, p.bg);
         assert_eq!(p.border_strong, p.text);
         assert_eq!(p.danger, p.text);

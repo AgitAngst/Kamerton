@@ -1,6 +1,6 @@
 # Kamerton — правила для сессий и агентов
 
-Что это: микшер громкости в трее для Windows 10/11, аналог EarTrumpet (Rust, egui, набор Anvil).
+Что это: микшер громкости в трее для Windows 10/11, аналог EarTrumpet (Rust, GPUI, набор Anvil).
 Состояние и долги владельца — [HANDOFF.md](HANDOFF.md); замысел и этапы — [SPEC.md](SPEC.md);
 документация того, что есть сейчас, — [docs/README.md](docs/README.md); работа идёт через OpenSpec
 (`openspec/changes/<имя>`). Весь текст пользователю — по-русски; тексты в интерфейсе — RU/EN,
@@ -9,7 +9,7 @@
 ## Интерфейс
 
 - Любая работа с видом — по [docs/ui-guideline.md](docs/ui-guideline.md); новое правило — туда же в том же шаге.
-- Цвета, шрифты, кнопки — только из `anvil-ui` (тег `kit-v*` в `Cargo.toml`); своих hex нет.
+- Цвета, шрифты, кнопки — только из `anvil-gpui` (тег `gpui-kit-v*` в `Cargo.toml`); своих hex нет.
 
 ## Звук Windows
 

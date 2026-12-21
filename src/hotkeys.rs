@@ -2,7 +2,141 @@
 // Регистрирует их поток трея (`tray.rs`), записывает страница настроек окна (`flyout.rs`).
 
 use crate::config::Settings;
-use eframe::egui::{Key, Modifiers};
+
+/// Клавиша сочетания. Имена для `settings.txt` и показа — те же, что давал egui (`Key::name`):
+/// стрелки словами, буквы и цифры одним знаком, пунктуация самим знаком.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Key {
+    Letter(char),
+    Digit(u32),
+    F(u8),
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Insert,
+    Delete,
+    Space,
+    Enter,
+    Tab,
+    Escape,
+    Backspace,
+    Minus,
+    Equals,
+    Comma,
+    Period,
+    Semicolon,
+    Slash,
+    Backslash,
+    OpenBracket,
+    CloseBracket,
+    Quote,
+    Backtick,
+}
+
+impl Key {
+    pub fn name(self) -> String {
+        match self {
+            Key::Letter(c) => c.to_string(),
+            Key::Digit(n) => n.to_string(),
+            Key::F(n) => format!("F{n}"),
+            Key::ArrowUp => "Up".into(),
+            Key::ArrowDown => "Down".into(),
+            Key::ArrowLeft => "Left".into(),
+            Key::ArrowRight => "Right".into(),
+            Key::PageUp => "PageUp".into(),
+            Key::PageDown => "PageDown".into(),
+            Key::Home => "Home".into(),
+            Key::End => "End".into(),
+            Key::Insert => "Insert".into(),
+            Key::Delete => "Delete".into(),
+            Key::Space => "Space".into(),
+            Key::Enter => "Enter".into(),
+            Key::Tab => "Tab".into(),
+            Key::Escape => "Escape".into(),
+            Key::Backspace => "Backspace".into(),
+            Key::Minus => "-".into(),
+            Key::Equals => "=".into(),
+            Key::Comma => ",".into(),
+            Key::Period => ".".into(),
+            Key::Semicolon => ";".into(),
+            Key::Slash => "/".into(),
+            Key::Backslash => "\\".into(),
+            Key::OpenBracket => "[".into(),
+            Key::CloseBracket => "]".into(),
+            Key::Quote => "'".into(),
+            Key::Backtick => "`".into(),
+        }
+    }
+
+    /// Клавиша по имени из `settings.txt` (регистр не важен).
+    pub fn by_name(name: &str) -> Option<Key> {
+        let n = name.trim();
+        let lower = n.to_ascii_lowercase();
+        let digit = |s: &str| s.parse::<u32>().ok().filter(|v| *v <= 9);
+        if n.len() == 1 {
+            let c = n.chars().next()?;
+            return Some(match c {
+                'A'..='Z' => Key::Letter(c),
+                'a'..='z' => Key::Letter(c.to_ascii_uppercase()),
+                '0'..='9' => Key::Digit(c as u32 - '0' as u32),
+                '-' => Key::Minus,
+                '=' => Key::Equals,
+                ',' => Key::Comma,
+                '.' => Key::Period,
+                ';' => Key::Semicolon,
+                '/' => Key::Slash,
+                '\\' => Key::Backslash,
+                '[' => Key::OpenBracket,
+                ']' => Key::CloseBracket,
+                '\'' => Key::Quote,
+                '`' => Key::Backtick,
+                _ => return None,
+            });
+        }
+        if let Some(d) = lower.strip_prefix('f').and_then(|s| s.parse::<u8>().ok()).filter(|v| (1..=24).contains(v)) {
+            return Some(Key::F(d));
+        }
+        if let Some(d) =
+            lower.strip_prefix("num").and_then(digit).or_else(|| lower.strip_prefix("digit").and_then(digit))
+        {
+            return Some(Key::Digit(d));
+        }
+        Some(match lower.as_str() {
+            "arrowup" | "up" => Key::ArrowUp,
+            "arrowdown" | "down" => Key::ArrowDown,
+            "arrowleft" | "left" => Key::ArrowLeft,
+            "arrowright" | "right" => Key::ArrowRight,
+            "pageup" => Key::PageUp,
+            "pagedown" => Key::PageDown,
+            "home" => Key::Home,
+            "end" => Key::End,
+            "insert" => Key::Insert,
+            "delete" | "del" => Key::Delete,
+            "space" => Key::Space,
+            "enter" | "return" => Key::Enter,
+            "tab" => Key::Tab,
+            "escape" | "esc" => Key::Escape,
+            "backspace" => Key::Backspace,
+            "minus" => Key::Minus,
+            "equals" | "plus" => Key::Equals,
+            "comma" => Key::Comma,
+            "period" => Key::Period,
+            "semicolon" => Key::Semicolon,
+            "slash" => Key::Slash,
+            "backslash" => Key::Backslash,
+            "openbracket" => Key::OpenBracket,
+            "closebracket" => Key::CloseBracket,
+            "quote" => Key::Quote,
+            "backtick" => Key::Backtick,
+            _ => return None,
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Slot {
@@ -142,7 +276,7 @@ impl AppAction {
     }
 }
 
-/// Медиа-клавиши громкости: у них нет `egui::Key`, окно ловит их само.
+/// Медиа-клавиши громкости: у них нет обычной клавиши окна, при записи их ловит хук клавиатуры.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Media {
     Up,
@@ -173,24 +307,11 @@ impl Media {
     fn by_name(name: &str) -> Option<Media> {
         Media::ALL.into_iter().find(|m| m.name().eq_ignore_ascii_case(name))
     }
-}
 
-pub fn media_key(event: &anvil_d3d::WindowEvent) -> Option<Media> {
-    use winit::event::ElementState;
-    use winit::keyboard::{KeyCode, PhysicalKey};
-    if let anvil_d3d::WindowEvent::KeyboardInput { event, is_synthetic: false, .. } = event
-        && event.state == ElementState::Pressed
-        && !event.repeat
-        && let PhysicalKey::Code(code) = event.physical_key
-    {
-        return Some(match code {
-            KeyCode::AudioVolumeUp => Media::Up,
-            KeyCode::AudioVolumeDown => Media::Down,
-            KeyCode::AudioVolumeMute => Media::Mute,
-            _ => return None,
-        });
+    /// Медиа-клавиша по коду Windows (`VK_VOLUME_*`) — для хука при записи сочетания.
+    pub fn from_vk(vk: u32) -> Option<Media> {
+        Media::ALL.into_iter().find(|m| m.vk() == vk)
     }
-    None
 }
 
 /// Сочетание клавиш. Медиа-клавиша, если задана, заменяет `key`.
@@ -251,7 +372,7 @@ impl Combo {
                 v.push(name.to_string());
             }
         }
-        v.push(self.media.map_or_else(|| self.key.name(), Media::name).to_string());
+        v.push(self.media.map_or_else(|| self.key.name(), |m| m.name().to_string()));
         v
     }
 
@@ -289,43 +410,33 @@ impl Combo {
         }
     }
 
-    /// Нажатие в окне → сочетание (если годится).
-    pub fn from_press(key: Key, m: Modifiers) -> Option<Combo> {
-        let c = Combo { ctrl: m.ctrl, alt: m.alt, shift: m.shift, win: false, key, media: None };
+    /// Нажатие в окне → сочетание (если годится). `key` — имя клавиши GPUI (`"a"`, `"up"`, `"f5"`, …).
+    pub fn from_press(key: &str, ctrl: bool, alt: bool, shift: bool) -> Option<Combo> {
+        let c = Combo { ctrl, alt, shift, win: false, key: Key::by_name(key)?, media: None };
         c.usable().then_some(c)
     }
 
     /// Нажатая в окне медиа-клавиша с модификаторами → сочетание (если годится).
-    pub fn from_media(media: Media, m: Modifiers) -> Option<Combo> {
-        let c = Combo { ctrl: m.ctrl, alt: m.alt, shift: m.shift, win: false, key: Key::Escape, media: Some(media) };
+    pub fn from_media(media: Media, ctrl: bool, alt: bool, shift: bool) -> Option<Combo> {
+        let c = Combo { ctrl, alt, shift, win: false, key: Key::Escape, media: Some(media) };
         c.usable().then_some(c)
     }
 }
 
 fn key_by_name(name: &str) -> Option<Key> {
-    Key::from_name(name).or_else(|| Key::ALL.iter().copied().find(|k| k.name().eq_ignore_ascii_case(name)))
+    Key::by_name(name)
 }
 
 fn is_function(k: Key) -> bool {
-    let n = k.name();
-    n.len() >= 2 && n.starts_with('F') && n[1..].chars().all(|c| c.is_ascii_digit())
+    matches!(k, Key::F(_))
 }
 
 /// Код клавиши Windows (VK_*).
 pub fn vk(k: Key) -> Option<u32> {
-    let n = k.name();
-    if n.len() == 1 {
-        let c = n.chars().next()?;
-        if c.is_ascii_uppercase() || c.is_ascii_digit() {
-            return Some(c as u32);
-        }
-    }
-    if let Some(num) = n.strip_prefix('F').and_then(|d| d.parse::<u32>().ok())
-        && (1..=24).contains(&num)
-    {
-        return Some(0x70 + num - 1);
-    }
     Some(match k {
+        Key::Letter(c) => c as u32,
+        Key::Digit(n) => 0x30 + n,
+        Key::F(n) => 0x70 + n as u32 - 1,
         Key::ArrowLeft => 0x25,
         Key::ArrowUp => 0x26,
         Key::ArrowRight => 0x27,
@@ -339,18 +450,8 @@ pub fn vk(k: Key) -> Option<u32> {
         Key::Space => 0x20,
         Key::Enter => 0x0D,
         Key::Tab => 0x09,
-        Key::Num0 => 0x30,
-        Key::Num1 => 0x31,
-        Key::Num2 => 0x32,
-        Key::Num3 => 0x33,
-        Key::Num4 => 0x34,
-        Key::Num5 => 0x35,
-        Key::Num6 => 0x36,
-        Key::Num7 => 0x37,
-        Key::Num8 => 0x38,
-        Key::Num9 => 0x39,
         Key::Minus => 0xBD,
-        Key::Plus | Key::Equals => 0xBB,
+        Key::Equals => 0xBB,
         Key::Comma => 0xBC,
         Key::Period => 0xBE,
         Key::Semicolon => 0xBA,
@@ -360,7 +461,7 @@ pub fn vk(k: Key) -> Option<u32> {
         Key::Backslash => 0xDC,
         Key::CloseBracket => 0xDD,
         Key::Quote => 0xDE,
-        _ => return None,
+        Key::Escape | Key::Backspace => return None,
     })
 }
 
@@ -434,8 +535,8 @@ mod tests {
         assert_eq!(Combo::parse("VolumeDown"), None);
         assert_eq!(Combo::parse("Ctrl+VolumeUp+A"), None);
         assert_eq!(Combo::parse("Ctrl+VolumeUp+VolumeDown"), None);
-        assert_eq!(Combo::from_media(Media::Down, Modifiers::NONE), None);
-        assert_eq!(Combo::from_media(Media::Down, Modifiers::ALT).unwrap().to_text(), "Alt+VolumeDown");
+        assert_eq!(Combo::from_media(Media::Down, false, false, false), None);
+        assert_eq!(Combo::from_media(Media::Down, false, true, false).unwrap().to_text(), "Alt+VolumeDown");
     }
 
     #[test]
@@ -454,15 +555,15 @@ mod tests {
         assert_eq!(c.vk(), Some(0x4D));
         assert_eq!(c.mods(), MOD_CONTROL | MOD_SHIFT | MOD_WIN);
         assert_eq!(vk(Key::ArrowDown), Some(0x28));
-        assert_eq!(vk(Key::Num5), Some(0x35));
-        assert_eq!(vk(Key::Copy), None);
+        assert_eq!(vk(Key::Digit(5)), Some(0x35));
+        assert_eq!(vk(Key::Escape), None);
     }
 
     #[test]
     fn press_needs_modifier() {
-        assert!(Combo::from_press(Key::A, Modifiers::NONE).is_none());
-        assert!(Combo::from_press(Key::A, Modifiers::CTRL).is_some());
-        assert!(Combo::from_press(Key::F5, Modifiers::NONE).is_some());
+        assert!(Combo::from_press("a", false, false, false).is_none());
+        assert!(Combo::from_press("a", true, false, false).is_some());
+        assert!(Combo::from_press("f5", false, false, false).is_some());
     }
 
     #[test]

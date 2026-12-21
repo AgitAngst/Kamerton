@@ -9,7 +9,7 @@ pub fn init() {
     let en = match std::env::var("KAMERTON_LANG").ok().as_deref() {
         Some("en") => true,
         Some("ru") => false,
-        _ => anvil_ui::lang::system_language() != anvil_ui::Lang::Ru,
+        _ => anvil_gpui::system_language() != anvil_gpui::Lang::Ru,
     };
     ENGLISH.store(en, Ordering::Relaxed);
 }
@@ -22,7 +22,7 @@ pub fn apply(pref: crate::config::LangPref) {
     let en = match pref {
         crate::config::LangPref::Ru => false,
         crate::config::LangPref::En => true,
-        crate::config::LangPref::System => anvil_ui::lang::system_language() != anvil_ui::Lang::Ru,
+        crate::config::LangPref::System => anvil_gpui::system_language() != anvil_gpui::Lang::Ru,
     };
     ENGLISH.store(en, Ordering::Relaxed);
 }

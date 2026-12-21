@@ -180,7 +180,51 @@ fn install_crash_log() {
     }));
 }
 
-/// Трей: значок и ядро звука, без окна и OpenGL. Второй экземпляр молча выходит.
+use anvil_gpui::gpui::{
+    App, AppContext, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
+};
+
+/// Параметры всплывающего окна: без рамки и изменения размера, поверх всех, без кнопки на панели
+/// задач, создаётся за экранами скрытым — место ставит содержимое на первом кадре.
+fn popup_options(show: bool) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(-32000.0), px(-32000.0)),
+            size: size(px(flyout::WIDTH), px(200.0)),
+        })),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Kamerton".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        focus: false,
+        show,
+        is_resizable: false,
+        window_min_size: Some(size(px(flyout::WIDTH), px(200.0))),
+        ..Default::default()
+    }
+}
+
+/// Перехватить закрытие окна: `on_close_requested` вида решает, прятать или закрывать.
+fn wire_close(
+    window: &mut anvil_gpui::gpui::Window,
+    cx: &mut App,
+    view: &anvil_gpui::gpui::Entity<flyout::FlyoutView>,
+) {
+    let weak = view.downgrade();
+    window.on_window_should_close(cx, move |window, app_cx| {
+        weak.update(app_cx, |view, _cx| view.on_close_requested(window)).unwrap_or(true)
+    });
+    let win_id = window.window_handle().window_id();
+    cx.on_window_closed(move |cx, closed| {
+        if closed == win_id {
+            cx.quit();
+        }
+    })
+    .detach();
+}
+
+/// Трей: значок и ядро звука. Второй экземпляр молча выходит.
 fn run_tray() -> Result<(), String> {
     // После «Перезапустить» старый процесс ещё выходит — подождать, пока он отпустит «один экземпляр».
     let patience = if std::env::var_os(update::RESTARTED).is_some() { 50 } else { 0 };
@@ -196,31 +240,49 @@ fn run_tray() -> Result<(), String> {
         return Ok(());
     };
     texts::init();
+    let settings = config::Settings::load();
+    let kit = flyout::kit_settings(&settings);
+    let gate = flyout::Gate::new();
+    let wake_gate = gate.clone();
+    let (audio, snapshot) = Audio::start_quiet(move || {
+        tray::refresh();
+        wake_gate.open();
+    })
+    .map_err(|e| e.to_string())?;
     // Окно микшера живёт в этом же процессе с самого старта (спрятано под плащом): по щелчку оно
     // только встаёт на место и проявляется.
-    anvil_d3d::run(
-        anvil_d3d::Config::popup("Kamerton", [flyout::WIDTH, 200.0]),
-        Box::new(|ctx, hwnd| {
-            let wake = ctx.clone();
-            let (audio, snapshot) = Audio::start_quiet(move || {
-                tray::refresh();
-                wake.request_repaint();
-            })
-            .map_err(|e| e.to_string())?;
-            let shared = std::sync::Arc::new(flyout::Shared::new(ctx.clone(), hwnd));
-            let repaint = ctx.clone();
-            let trace = std::env::var_os("KAMERTON_TRACE").is_some();
+    let trace = std::env::var_os("KAMERTON_TRACE").is_some();
+    anvil_gpui::application().with_quit_mode(QuitMode::Explicit).run(move |cx| {
+        anvil_gpui::install(cx, &kit);
+        let opening = cx.open_window(popup_options(false), move |window, cx| {
+            let _ = anvil_gpui::set_always_on_top(window, true);
+            let _ = anvil_gpui::set_skip_taskbar(window, true);
+            let hwnd = anvil_gpui::taskbar::window_handle(window).unwrap_or(0);
+            let wake_gate = gate.clone();
+            let shared = std::sync::Arc::new(flyout::Shared::new(std::sync::Arc::new(move || wake_gate.open()), hwnd));
+            let repaint_gate = gate.clone();
             update::init(move || {
                 if trace && let Some(u) = update::get() {
+                    // trace захвачен копией bool в замыкание выше
                     eprintln!("trace: update {:?}", u.state());
                 }
-                repaint.request_repaint();
+                repaint_gate.open();
             });
             tray::start(audio.control(), shared.clone());
             ipc::start(audio.control(), shared.clone());
-            Ok(Box::new(flyout::Flyout::in_tray(ctx, hwnd, audio, &snapshot, shared)) as Box<dyn anvil_d3d::Content>)
-        }),
-    )
+            let view = cx.new(|_cx| flyout::FlyoutView::in_tray(audio, &snapshot, shared, gate.clone()));
+            wire_close(window, cx, &view);
+            view
+        });
+        cx.spawn(async move |cx| {
+            if let Err(error) = opening.await {
+                eprintln!("window: {error}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    });
+    Ok(())
 }
 
 /// Окно микшера Kamerton: обычное окно со всеми устройствами. Второе — выводит первое наверх.
@@ -228,29 +290,60 @@ fn run_mixer() -> Result<(), String> {
     texts::init();
     let settings = config::Settings::load();
     texts::apply(settings.lang);
+    let kit = flyout::kit_settings(&settings);
     let title = texts::T::MixerApp.get();
     let snapping = std::env::var_os("KAMERTON_SNAP").is_some();
     let Some(_instance) = sys::single_mixer() else {
         sys::raise_window(title);
         return Ok(());
     };
-    anvil_d3d::run(
-        anvil_d3d::Config {
-            title: title.into(),
-            size: [960.0, 560.0],
-            decorations: true,
-            // Размер — по числу устройств и программ (`Flyout::fit_mixer`).
-            resizable: false,
-            always_on_top: settings.mixer_on_top,
-            skip_taskbar: false,
-            // Снимок для проверки вида — за экранами и без фокуса, не мешая пользователю.
-            position: snapping.then_some([-4000, -4000]),
-            active: !snapping,
-        },
-        Box::new(|ctx, hwnd| {
-            flyout::Flyout::mixer_window(ctx, hwnd).map(|f| Box::new(f) as Box<dyn anvil_d3d::Content>)
-        }),
-    )
+    let gate = flyout::Gate::new();
+    let wake_gate = gate.clone();
+    let (audio, _snapshot) = Audio::start_quiet(move || {
+        wake_gate.open();
+    })
+    .map_err(|e| e.to_string())?;
+    let on_top = settings.mixer_on_top;
+    anvil_gpui::application().run(move |cx| {
+        anvil_gpui::install(cx, &kit);
+        let origin = if snapping { point(px(-4000.0), px(-4000.0)) } else { point(px(0.0), px(0.0)) };
+        let bounds = if snapping {
+            Bounds { origin, size: size(px(960.0), px(560.0)) }
+        } else {
+            Bounds::centered(None, size(px(960.0), px(560.0)), cx)
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            focus: !snapping,
+            show: true,
+            is_resizable: false,
+            ..Default::default()
+        };
+        let opening = cx.open_window(options, move |window, cx| {
+            if on_top {
+                let _ = anvil_gpui::set_always_on_top(window, true);
+            }
+            let hwnd = anvil_gpui::taskbar::window_handle(window).unwrap_or(0);
+            let wake_gate = gate.clone();
+            let shared = std::sync::Arc::new(flyout::Shared::new(std::sync::Arc::new(move || wake_gate.open()), hwnd));
+            let view = cx.new(|_cx| flyout::FlyoutView::mixer_window(audio, shared, gate.clone()));
+            wire_close(window, cx, &view);
+            view
+        });
+        cx.spawn(async move |cx| {
+            if let Err(error) = opening.await {
+                eprintln!("window: {error}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    });
+    Ok(())
 }
 
 /// Окно микшера отдельным процессом — для проверки вида (`--flyout --passive`).
@@ -261,16 +354,41 @@ fn run_flyout(anchor: Option<&str>, passive: bool) -> Result<(), String> {
         let v: Vec<i32> = a.split(',').filter_map(|x| x.trim().parse().ok()).collect();
         (v.len() == 4).then(|| placement::Rect { left: v[0], top: v[1], right: v[2], bottom: v[3] })
     });
-    anvil_d3d::run(
-        anvil_d3d::Config::popup("Kamerton", [flyout::WIDTH, 200.0]),
-        Box::new(move |ctx, hwnd| {
-            // Снимок страницы настроек показывает и блок обновлений (без сети: проверка только по кнопке).
-            if std::env::var_os("KAMERTON_SNAP").is_some() {
-                update::init(|| {});
+    let settings = config::Settings::load();
+    let kit = flyout::kit_settings(&settings);
+    let gate = flyout::Gate::new();
+    let wake_gate = gate.clone();
+    let (audio, snapshot) = Audio::start_quiet(move || {
+        wake_gate.open();
+    })
+    .map_err(|e| e.to_string())?;
+    // Снимок страницы настроек показывает и блок обновлений (без сети: проверка только по кнопке).
+    if std::env::var_os("KAMERTON_SNAP").is_some() {
+        let g = gate.clone();
+        update::init(move || g.open());
+    }
+    anvil_gpui::application().run(move |cx| {
+        anvil_gpui::install(cx, &kit);
+        let opening = cx.open_window(popup_options(true), move |window, cx| {
+            let _ = anvil_gpui::set_always_on_top(window, true);
+            let _ = anvil_gpui::set_skip_taskbar(window, true);
+            let hwnd = anvil_gpui::taskbar::window_handle(window).unwrap_or(0);
+            let wake_gate = gate.clone();
+            let shared = std::sync::Arc::new(flyout::Shared::new(std::sync::Arc::new(move || wake_gate.open()), hwnd));
+            let view =
+                cx.new(|_cx| flyout::FlyoutView::standalone(audio, &snapshot, shared, gate.clone(), anchor, passive));
+            wire_close(window, cx, &view);
+            view
+        });
+        cx.spawn(async move |cx| {
+            if let Err(error) = opening.await {
+                eprintln!("window: {error}");
+                cx.update(|cx| cx.quit());
             }
-            flyout::Flyout::standalone(ctx, hwnd, anchor, passive).map(|f| Box::new(f) as Box<dyn anvil_d3d::Content>)
-        }),
-    )
+        })
+        .detach();
+    });
+    Ok(())
 }
 
 fn main() {

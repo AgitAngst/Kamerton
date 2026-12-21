@@ -3,8 +3,8 @@
 // изменения OpenSpec `stage-0-9-mark-motion` (в `openspec/changes/`, после архивации — в `openspec/changes/archive/`;
 // классы `MarkScene`, `SpeakerScene`); где расходятся — прав эталон. Кадр рисует `mark_render`.
 
-use anvil_ui::motion::machine::{LONG_AGO, Scene};
-use anvil_ui::motion::{self, ease_in, ease_out, ease_standard};
+use anvil_gpui::motion::machine::{LONG_AGO, Scene};
+use anvil_gpui::motion::{self, ease_in, ease_out, ease_standard};
 
 /// Ручки едут к новой громкости.
 pub const SLIDE: f32 = motion::LAYOUT;

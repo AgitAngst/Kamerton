@@ -301,6 +301,7 @@ pub fn to_pos(volume: f32, log: bool) -> f32 {
     if log { volume.clamp(0.0, 1.0).sqrt() } else { volume.clamp(0.0, 1.0) }
 }
 
+#[allow(dead_code)] // обратная шкала нужна тестам и паритету с egui-ползунком
 pub fn from_pos(pos: f32, log: bool) -> f32 {
     let p = pos.clamp(0.0, 1.0);
     if log { p * p } else { p }

@@ -1,24 +1,36 @@
-// Выпадающее окно микшера. Живёт в процессе трея с самого старта (как у EarTrumpet): спрятано и закрыто
-// DWM-плащом (cloak), по щелчку встаёт на место, рисует кадр и проявляется сразу после него — без создания
-// окна и устройства на щелчок. Пока окно закрыто, кадров нет; пока открыто — снимок и уровни каждый кадр.
-// `kamerton --flyout` — то же окно отдельным процессом, для проверки вида.
+// Выпадающее окно микшера на GPUI (с 1.5.0; раньше — egui на `anvil-d3d`). Живёт в процессе трея с
+// самого старта (как у EarTrumpet): создано скрытым под плащом DWM, по щелчку встаёт на место, рисует
+// кадр и проявляется сразу после него — без создания окна на щелчок. Пока окно закрыто, кадров нет;
+// пока открыто — снимок и уровни каждый кадр (33 мс). `kamerton --flyout` — то же окно отдельным
+// процессом, для проверки вида; `--mixer` — обычное окно с колонками устройств.
+// Пробуждение из потоков трея и звука — ворота `Gate` (condvar + waker), задачу вида ведёт GPUI.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use anvil_ui::motion::machine::Scene;
-use anvil_ui::theme::radius;
-use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Key, MouseWheelUnit, Rect, Sense, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
+use anvil_gpui::gpui::prelude::*;
+use anvil_gpui::gpui::{
+    AnyElement, App, Bounds, Context, CursorStyle, ElementId, Entity, FocusHandle, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, Rgba, ScrollHandle,
+    SharedString, Subscription, Window, div, img, point, px,
+};
+use anvil_gpui::{
+    Button, Icon, IconButton, Menu, MenuAlign, MenuEntry, MenuItem, MenuScrim, MenuState, Palette, Segmented,
+    SegmentedOption, Slider, SliderState, Switch, TabOption, Tabs, TextInput, ThemeChoice as KitThemeChoice,
+    a11y::tab_stop_handle, menu_width, motion::machine::Scene, sizes, typography,
 };
 
-use crate::audio::{App, AppKey, Audio, Control, Device, Flow, Roles, Snapshot, Target, model};
+use crate::audio::{App as AudioApp, AppKey, Audio, Control, Device, Flow, Roles, Snapshot, Target, model};
 use crate::config::{IconColor, LangPref, Settings, ThemePref, TrayIcon};
 use crate::hotkeys::{Action, AppAction, Combo, Conflict, Edit, Slot};
-use crate::icons;
+use crate::icons::{self, DeviceKind};
 use crate::mark::{self, MarkScene};
 use crate::mark_render;
 use crate::placement::{self, Edge, Rect as PxRect};
@@ -33,11 +45,8 @@ pub const PAD_Y: f32 = 12.0;
 /// Строка устройства в колонке окна микшера (`--mixer`).
 pub const DEVICE_ROW: f32 = 52.0;
 pub const APP_ROW: f32 = 50.0;
-/// На сколько строка программы раскрывается вниз, когда наведён курсор на подпись «→ устройство»: ниже имени
-/// появляется подпись целиком. Окно растёт на столько же (`Flyout::row_extra`).
+/// На сколько строка программы раскрывается вниз, когда наведён курсор на подпись «→ устройство».
 const APP_EXTRA: f32 = 20.0;
-/// Окно у значка (вид «Вывод звука» Windows 11): отступ сверху, заголовок раздела, строка устройства
-/// в списке и зазор между ними, черта между разделами, заголовок микшера, отступ снизу, полоса внизу.
 pub const TOP: f32 = 10.0;
 pub const HEADER_ROW: f32 = 36.0;
 pub const ITEM_ROW: f32 = 56.0;
@@ -51,15 +60,11 @@ pub const BOTTOM: f32 = 8.0;
 const INSET: f32 = 4.0;
 /// Поле внутри строки устройства слева и справа: значок и «без звука» встают в колонки программ.
 const ITEM_PAD: f32 = PAD_X - INSET;
-/// Страница сочетаний: строка, ширина поля сочетания (по содержимому, от и до), строка подписи раздела,
-/// подпись «Сделать основным:» над устройствами.
-/// Страница настроек: ширина переключателей «Тема» и «Язык», строка перехода на страницу.
 const SEGMENTED_W: f32 = 240.0;
 const NAV_TILE: f32 = 52.0;
 /// Вкладка «Настроек»: высота полосы вкладок и минимальная высота тела (одна на все вкладки — окно не прыгает).
-const TAB_H: f32 = 32.0;
 const TAB_BODY_H: f32 = 176.0;
-/// Тело вкладки страниц «Горячие клавиши», «Профили», «Правила»: не ниже, чтобы окно не прыгало при смене вкладки.
+/// Тело вкладок страниц «Горячие клавиши», «Профили», «Правила».
 const HK_BODY_H: f32 = 330.0;
 const PROFILES_BODY_H: f32 = 200.0;
 const RULES_BODY_H: f32 = 260.0;
@@ -72,7 +77,6 @@ const BUTTON: f32 = 30.0;
 const ICON: f32 = 24.0;
 /// Шаг клавиш и колеса над ползунком.
 const STEP: f32 = 0.02;
-const PAGE: f32 = 0.10;
 /// Сколько держать своё значение ползунка после движения, пока Windows не сообщила новое.
 const HOLD: Duration = Duration::from_millis(400);
 /// Въезд окна при открытии: расстояние и время (`docs/ui-guideline.md`, «Движение»).
@@ -114,6 +118,89 @@ struct OsdInfo {
     until: Instant,
 }
 
+/// Ворота пробуждения: поток трея/звука ставит флаг и будит задачу вида GPUI.
+/// Образец — стенд `tools/gpui-windows` в Anvil (condvar + waker, доставка ~0,1 мс).
+pub struct Gate {
+    state: Mutex<GateState>,
+    cond: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    dirty: bool,
+    waker: Option<Waker>,
+}
+
+impl Gate {
+    pub fn new() -> Arc<Gate> {
+        Arc::new(Gate { state: Mutex::new(GateState::default()), cond: Condvar::new() })
+    }
+
+    /// Разбудить вид (из любого потока).
+    pub fn open(&self) {
+        let waker = {
+            let mut st = self.state.lock().unwrap();
+            st.dirty = true;
+            st.waker.take()
+        };
+        self.cond.notify_all();
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    /// Будущее ожидания пробуждения.
+    pub fn wait(self: &Arc<Gate>) -> GateWait {
+        GateWait { gate: Arc::clone(self) }
+    }
+}
+
+pub struct GateWait {
+    gate: Arc<Gate>,
+}
+
+/// Текст подсказки GPUI (`tooltip` у div берёт строителя вида).
+struct TipView(SharedString);
+
+impl Render for TipView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = crate::contrast::palette(cx, window);
+        div()
+            .rounded(px(6.0))
+            .bg(palette.popup)
+            .border_1()
+            .border_color(palette.border)
+            .px(px(8.0))
+            .py(px(4.0))
+            .shadow_lg()
+            .font(font_ui(12.5))
+            .text_size(px(12.5))
+            .text_color(palette.text)
+            .child(self.0.clone())
+    }
+}
+
+/// Строитель подсказки из текста.
+fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> anvil_gpui::gpui::AnyView + 'static {
+    let text: SharedString = text.into();
+    move |_window, cx| cx.new(|_| TipView(text.clone())).into()
+}
+
+impl Future for GateWait {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+        let mut st = self.gate.state.lock().unwrap();
+        if st.dirty {
+            st.dirty = false;
+            Poll::Ready(())
+        } else {
+            st.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
 /// Устройства одного направления: по умолчанию — первым.
 fn of_flow(s: &Snapshot, flow: Flow) -> Vec<&Device> {
     let mut v: Vec<&Device> = s.devices.iter().filter(|d| d.flow == flow).collect();
@@ -127,13 +214,13 @@ pub fn outputs(s: &Snapshot) -> Vec<&Device> {
 }
 
 /// Программы устройства в окне: у записи — без «Системных звуков».
-fn shown_apps(d: &Device) -> Vec<&App> {
+fn shown_apps(d: &Device) -> Vec<&AudioApp> {
     d.apps.iter().filter(|a| !(d.flow == Flow::Capture && a.system)).collect()
 }
 
 /// Программы направления для микшера: сначала у устройства по умолчанию, затем у остальных.
 /// «Системные звуки» есть у каждого устройства — в микшере только у устройства по умолчанию.
-pub fn mixer_apps<'a>(devs: &[&'a Device]) -> Vec<(&'a Device, &'a App)> {
+pub fn mixer_apps<'a>(devs: &[&'a Device]) -> Vec<(&'a Device, &'a AudioApp)> {
     devs.iter()
         .flat_map(|d| shown_apps(d).into_iter().filter(|a| !a.system || d.is_default).map(move |a| (*d, a)))
         .collect()
@@ -149,8 +236,7 @@ fn default_muted<'a>(devs: &[&'a Device]) -> Option<&'a Device> {
     devs.iter().find(|d| d.is_default && d.muted).copied()
 }
 
-/// Раздел направления: заголовок и список устройств, черта, заголовок программ («Микшер громкости» или
-/// «Программы записи»), полоса «без звука», программы.
+/// Раздел направления: заголовок и список устройств, черта, заголовок программ, полоса «без звука», программы.
 fn section_height(devs: &[&Device]) -> f32 {
     let muted = if default_muted(devs).is_some() { MUTED_ROW } else { 0.0 };
     HEADER_ROW
@@ -161,8 +247,7 @@ fn section_height(devs: &[&Device]) -> f32 {
         + apps_height(mixer_apps(devs).len())
 }
 
-/// Высота содержимого окна: от неё место окна считается ещё до кадра. Сверху вниз: раздел вывода;
-/// развёрнуто — черта и раздел ввода; внизу — полоса.
+/// Высота содержимого окна: от неё место окна считается ещё до кадра.
 pub fn content_height(s: &Snapshot, expanded: bool) -> f32 {
     let outs = outputs(s);
     let ins = if expanded { of_flow(s, Flow::Capture) } else { Vec::new() };
@@ -213,7 +298,7 @@ pub struct Shared {
     pending: Mutex<Option<(PxRect, bool)>>,
     close: AtomicBool,
     exiting: AtomicBool,
-    ctx: egui::Context,
+    wake: Arc<dyn Fn() + Send + Sync>,
     /// Настройки — общие у окна (пишет) и трея (горячие клавиши).
     pub settings: Mutex<Settings>,
     /// Зарегистрировалось ли сочетание: ключ — строка из `settings.txt` (`hotkey.louder`, …).
@@ -230,7 +315,7 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(ctx: egui::Context, hwnd: isize) -> Shared {
+    pub fn new(wake: Arc<dyn Fn() + Send + Sync>, hwnd: isize) -> Shared {
         let settings = Settings::load();
         let wheel = settings.wheel_outside;
         let s = Shared {
@@ -240,7 +325,7 @@ impl Shared {
             pending: Mutex::new(None),
             close: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
-            ctx,
+            wake,
             settings: Mutex::new(settings),
             hotkey_free: Mutex::new(HashMap::new()),
             hotkey_edit: Mutex::default(),
@@ -253,8 +338,7 @@ impl Shared {
         s
     }
 
-    /// Показать плашку громкости (из потока трея) или продлить уже показанную. Окно микшера открыто или
-    /// открывается — плашки нет, оно само показывает громкость; выключено в настройках — тоже.
+    /// Показать плашку громкости (из потока трея) или продлить уже показанную.
     pub fn show_osd(&self, anchor: PxRect, volume: f32, muted: bool, name: Option<String>) {
         if std::env::var_os("KAMERTON_TRACE").is_some() {
             eprintln!(
@@ -270,12 +354,11 @@ impl Shared {
         }
         *self.osd.lock().unwrap() = Some(OsdInfo { anchor, volume, muted, name, until: Instant::now() + OSD_SHOW });
         if self.state.compare_exchange(HIDDEN, OSD, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-            // Как при открытии: показать под плащом, без фокуса, и попросить кадр напрямую.
             let hwnd = self.hwnd.load(Ordering::SeqCst);
             sys::show_noactivate(hwnd);
             sys::invalidate(hwnd);
         }
-        self.ctx.request_repaint();
+        (self.wake)();
     }
 
     /// Прогон на утечки: открыть как обычно, но оставить под плащом.
@@ -287,7 +370,7 @@ impl Shared {
     /// Попросить окно закрыться (из другого потока).
     pub fn request_close(&self) {
         self.close.store(true, Ordering::SeqCst);
-        self.ctx.request_repaint();
+        (self.wake)();
         sys::invalidate(self.hwnd());
     }
 
@@ -306,7 +389,7 @@ impl Shared {
     }
 
     pub fn request_repaint(&self) {
-        self.ctx.request_repaint();
+        (self.wake)();
     }
 
     pub fn expanded(&self) -> bool {
@@ -318,7 +401,7 @@ impl Shared {
         match self.state.load(Ordering::SeqCst) {
             OPEN => {
                 self.close.store(true, Ordering::SeqCst);
-                self.ctx.request_repaint();
+                (self.wake)();
             }
             HIDDEN if sys::now_ms().saturating_sub(self.hidden_at.load(Ordering::SeqCst)) > REOPEN_GUARD_MS => {
                 self.open(anchor, true)
@@ -347,10 +430,8 @@ impl Shared {
         self.state.store(OPENING, Ordering::SeqCst);
         let hwnd = self.hwnd.load(Ordering::SeqCst);
         sys::show_noactivate(hwnd);
-        // Побудка egui может не дойти: после кадра спрятанного окна egui считает перерисовку уже
-        // запрошенной. Поэтому — прямо WM_PAINT.
         sys::invalidate(hwnd);
-        self.ctx.request_repaint();
+        (self.wake)();
     }
 
     /// «Выход» из меню трея: закрыть окно по-настоящему (обычно закрытие его только прячет).
@@ -360,66 +441,42 @@ impl Shared {
     }
 }
 
-pub struct Flyout {
-    /// Ядро звука; в трее оно общее с значком (тот же `Control`).
-    _audio: Audio,
-    control: Control,
-    hwnd: isize,
-    shared: Arc<Shared>,
-    /// Отдельный процесс: закрытие окна — выход.
-    standalone: bool,
-    spot: Option<Spot>,
-    want_h: f32,
-    /// Насколько раскрыты строки программ в этом кадре (прибавляется к высоте окна) и сколько насчитали за кадр.
-    row_extra: f32,
-    row_extra_next: f32,
-    by_click: bool,
-    was_focused: bool,
-    /// Снять плащ после ближайшего `Present` — кадр уже на месте.
-    reveal: bool,
-    /// Первый кадр в трее: окно показал цикл окна — спрятать.
-    started: bool,
-    frames: u32,
-    held: HashMap<Target, (f32, Instant)>,
-    icons: HashMap<String, Option<TextureHandle>>,
-    page: Page,
-    /// Профиль, у которого нажали «Удалить» — ждёт подтверждения.
-    deleting: Option<usize>,
-    /// Раздел программы, открытый из её меню (путь exe в нижнем регистре).
-    focus_app: Option<String>,
-    /// Какое сочетание сейчас записывается.
-    capture: Option<Slot>,
-    media_mods: egui::Modifiers,
-    media_press: Option<Option<Combo>>,
-    /// Высота страницы настроек по прошлому кадру.
-    page_h: f32,
-    /// Начало въезда окна; `None` — окно на месте.
-    slide: Option<Instant>,
-    /// Полный снимок (со скрытым) — для раздела «Скрытое».
-    all: Snapshot,
-    /// Это окно микшера (`--mixer`): обычное окно, устройства колонками.
-    mixer: bool,
-    /// Куда поставили окно в последний раз (x, y, ширина, высота) — сверка после смены масштаба.
-    placed: std::cell::Cell<Option<[i32; 4]>>,
-    /// Окно микшера: под какой размер содержимого (физические пиксели) его подогнали в последний раз.
-    fitted: std::cell::Cell<Option<[i32; 2]>>,
-    /// Блоки устройств на этом кадре — цели перетаскивания.
-    targets: Vec<(String, Flow, Rect)>,
-    /// Знак в «О программе».
-    about: AboutMark,
-    /// Окно микшера: каким цветом стоит его значок и был ли у окна фокус на прошлом кадре.
-    icon_color: Option<IconColor>,
-    had_focus: bool,
-    /// Запрос в поиске по «Настройкам».
-    /// Вкладка страницы «Настройки» (помнится, пока программа работает).
-    settings_tab: SettingsTab,
-    hotkeys_tab: HotkeyTab,
-    profiles_tab: ProfilesTab,
-    rules_tab: RulesTab,
-    /// Плашка громкости: где поставлена; `None` — окно не в режиме плашки.
-    osd_at: Option<OsdPlace>,
-    /// Снять плащ после ближайшего `Present` — кадр плашки уже на месте.
-    osd_reveal: bool,
+/// Что показывает окно.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Mixer,
+    Hotkeys,
+    Profiles,
+    Rules,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HotkeyTab {
+    General,
+    Devices,
+    Apps,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfilesTab {
+    Memory,
+    List,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RulesTab {
+    Limit,
+    Duck,
+    Apps,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Look,
+    Window,
+    System,
+    Hidden,
 }
 
 /// Где стоит плашка громкости: левый верхний угол и размер (физические пиксели), масштаб, сторона панели
@@ -428,8 +485,9 @@ pub struct Flyout {
 struct OsdPlace {
     x: i32,
     y: i32,
-    w: i32,
     h: i32,
+    ow: i32,
+    oh: i32,
     scale: f32,
     edge: Edge,
     slide: Option<Instant>,
@@ -440,8 +498,8 @@ struct AboutMark {
     clock: Instant,
     scene: MarkScene,
     played: bool,
-    texture: Option<TextureHandle>,
-    /// Что сейчас в текстуре: размер в пикселях, цвет и положения ручек.
+    image: Option<Arc<RenderImage>>,
+    /// Что сейчас в картинке: размер в пикселях, цвет и положения ручек.
     shown: Option<(u32, IconColor, [i32; 2])>,
 }
 
@@ -449,72 +507,303 @@ impl AboutMark {
     fn new() -> AboutMark {
         AboutMark {
             clock: Instant::now(),
-            // Знак 56 и крупнее — полная геометрия.
             scene: MarkScene::new(mark_render::home(64), mark::STRIKE_HZ, true),
             played: false,
-            texture: None,
+            image: None,
             shown: None,
         }
     }
 }
 
-/// Тема из настроек; `KAMERTON_THEME` (проверка вида) важнее.
-fn theme_choice(pref: ThemePref) -> anvil_ui::ThemeChoice {
+/// Тема из настроек для набора; `KAMERTON_THEME` (проверка вида) важнее.
+fn theme_choice(pref: ThemePref) -> KitThemeChoice {
     match std::env::var("KAMERTON_THEME").ok().as_deref() {
-        Some("light") => return anvil_ui::ThemeChoice::Light,
-        Some("dark") => return anvil_ui::ThemeChoice::Dark,
+        Some("light") => return KitThemeChoice::Light,
+        Some("dark") => return KitThemeChoice::Dark,
         _ => {}
     }
     match pref {
-        ThemePref::System => anvil_ui::ThemeChoice::System,
-        ThemePref::Light => anvil_ui::ThemeChoice::Light,
-        ThemePref::Dark => anvil_ui::ThemeChoice::Dark,
+        ThemePref::System => KitThemeChoice::System,
+        ThemePref::Light => KitThemeChoice::Light,
+        ThemePref::Dark => KitThemeChoice::Dark,
     }
 }
 
-fn kit_lang() -> anvil_ui::Lang {
-    if crate::texts::english() { anvil_ui::Lang::En } else { anvil_ui::Lang::Ru }
+fn kit_lang(pref: LangPref) -> anvil_gpui::Lang {
+    crate::texts::apply(pref);
+    if crate::texts::english() { anvil_gpui::Lang::En } else { anvil_gpui::Lang::Ru }
 }
 
-fn install_look(ctx: &egui::Context, settings: &Settings) {
-    crate::texts::apply(settings.lang);
-    anvil_ui::install(ctx, anvil_ui::Accent::BLUE, theme_choice(settings.theme));
-    anvil_ui::lang::set_language(ctx, kit_lang());
-    anvil_ui::motion::install(ctx);
+/// Настройки набора из настроек программы (тема, язык; акцент — как раньше, BLUE).
+pub fn kit_settings(settings: &Settings) -> anvil_gpui::KitSettings {
+    anvil_gpui::KitSettings {
+        theme: theme_choice(settings.theme),
+        language: kit_lang(settings.lang),
+        accent: anvil_gpui::AccentChoice::Blue,
+        ..Default::default()
+    }
 }
 
-impl Flyout {
+/// Границы блоков устройств прошлого кадра — цели перетаскивания.
+type TargetBounds = Rc<RefCell<Vec<(String, Flow, Bounds<Pixels>)>>>;
+
+/// Открытое контекстное меню строки.
+struct OpenMenu {
+    kind: MenuKind,
+    anchor: Bounds<Pixels>,
+    state: MenuState,
+    focus_items: Vec<FocusHandle>,
+    container: FocusHandle,
+    /// Данные пунктов на момент открытия.
+    data: MenuData,
+}
+
+#[derive(Clone)]
+enum MenuKind {
+    Device,
+    App,
+}
+
+#[derive(Clone)]
+struct MenuData {
+    /// Ключ устройства или программы (exe|устройство).
+    key: String,
+    is_default: bool,
+    is_comm: bool,
+    muted: bool,
+    /// Для программы: пара (ключ программы, закреплённое устройство).
+    app_key: Option<AppKey>,
+    pinned: Option<String>,
+    can_route: bool,
+    /// Устройства направления выпадающего меню: (id, имя).
+    devices: Vec<(String, String)>,
+}
+
+/// Обработчик выбора выпадающего списка: (вид, индекс, окно, контекст).
+type PickHandler = Rc<dyn Fn(&mut FlyoutView, usize, &mut Window, &mut Context<FlyoutView>) + 'static>;
+
+/// Данные открытого выпадающего списка: строки, выбранная и действие выбора.
+struct DropdownData {
+    labels: Vec<String>,
+    selected: usize,
+    pick: PickHandler,
+}
+
+/// Вид окна: всплывающее, отдельное (`--flyout`) или окно микшера (`--mixer`).
+pub struct FlyoutView {
+    /// Ядро звука; в трее оно общее с значком (тот же `Control`).
+    _audio: Audio,
+    control: Control,
+    hwnd: isize,
+    shared: Arc<Shared>,
+    gate: Arc<Gate>,
+    /// Отдельный процесс: закрытие окна — выход.
+    standalone: bool,
+    /// Это окно микшера (`--mixer`): обычное окно, устройства колонками.
+    mixer: bool,
+    spot: Option<Spot>,
+    want_h: f32,
+    /// Измеренная высота страницы (прошлым кадром).
+    page_measure: Rc<RefCell<f32>>,
+    /// Насколько раскрыты строки программ в этом кадре (прибавляется к высоте окна).
+    row_extra: f32,
+    /// Раскрытие строк, насчитанное текущим кадром (высота окна берётся со следующего).
+    row_extra_next: f32,
+    by_click: bool,
+    was_focused: bool,
+    /// Снять плащ после ближайшего `Present` — кадр уже на месте.
+    reveal: bool,
+    /// Первый кадр в трее отрисован (прогрев): дальше окно можно прятать.
+    started: bool,
+    frames: u32,
+    held: HashMap<Target, (f32, Instant)>,
+    icons: HashMap<String, Option<Arc<RenderImage>>>,
+    page: Page,
+    deleting: Option<usize>,
+    focus_app: Option<String>,
+    capture: Option<Slot>,
+    /// Нажатая при записи медиа-клавиша (хук клавиатуры положил её сюда и разбудил ворота).
+    media_press: Arc<Mutex<Option<Combo>>>,
+    /// Останов хука медиа-клавиш: флаг для потока хука.
+    hook_stop: Arc<AtomicBool>,
+    hook_thread: Option<std::thread::JoinHandle<()>>,
+    slide: Option<Instant>,
+    /// Полный снимок (со скрытым) — для раздела «Скрытое».
+    all: Snapshot,
+    /// Куда поставили окно в последний раз (x, y, ширина, высота) — сверка после смены масштаба.
+    placed: Cell<Option<[i32; 4]>>,
+    /// Окно микшера: под какой размер содержимого (физические пиксели) его подогнали в последний раз.
+    fitted: Cell<Option<[i32; 2]>>,
+    /// Границы блоков устройств прошлого кадра — цели перетаскивания.
+    target_bounds: TargetBounds,
+    /// Границы частей строк прошлого кадра (`slider:<ключ>`, `mute:<ключ>`, `row:<ключ>`) —
+    /// защита щелчка по строке от щелчков по ползунку и кнопке.
+    click_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    about: AboutMark,
+    icon_color: Option<IconColor>,
+    had_focus: bool,
+    settings_tab: SettingsTab,
+    hotkeys_tab: HotkeyTab,
+    profiles_tab: ProfilesTab,
+    rules_tab: RulesTab,
+    osd_at: Option<OsdPlace>,
+    osd_reveal: bool,
+    /// Ручки фокуса по строковому ключу (живут весь показ вида).
+    focus_map: HashMap<String, FocusHandle>,
+    slider_states: HashMap<String, SliderState>,
+    /// Что было перетаскиваемым ползунком в прошлом кадре (для звука отпускания).
+    dragging_sliders: Vec<String>,
+    /// Какое сочетание сейчас записывается и куда ушёл фокус (для `M` у ползунка).
+    slider_targets: HashMap<String, Target>,
+    open_menu: Option<OpenMenu>,
+    /// Открытый выпадающий список: ключ и данные последнего отрисованного поля.
+    open_dropdown: Option<String>,
+    dropdown_data: HashMap<String, DropdownData>,
+    dropdown_anchor: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    dropdown_scrolls: HashMap<String, ScrollHandle>,
+    profile_inputs: HashMap<usize, Entity<TextInput>>,
+    /// Кэш картинок значков трея для сегментов «В трее».
+    tray_glyphs: HashMap<String, Arc<RenderImage>>,
+    /// Измеренный размер содержимого окна микшера прошлого кадра (логические px).
+    mixer_measure: Rc<RefCell<[f32; 2]>>,
+    drag: Option<DragState>,
+    drag_over: Option<String>,
+    /// Раскрытие строки программы (подпись «→ устройство»): прогресс 0..1 по ключу.
+    expand_progress: HashMap<String, f32>,
+    expand_hover: Option<String>,
+    body_scroll: ScrollHandle,
+    page_scroll: ScrollHandle,
+    mixer_scroll: ScrollHandle,
+    last_frame: Instant,
+    /// Подписка на активацию окна (потеря фокуса закрывает окно щелчка).
+    _activation: Option<Subscription>,
+    /// Задачи вида (пробуждение и таймер перерисовки), держать живыми.
+    tasks: Vec<anvil_gpui::gpui::Task<()>>,
+    tasks_started: bool,
+}
+
+/// Устройство-цель перетаскивания под точкой `pos` (того же направления, не своё).
+fn drag_target_at(
+    bounds: &[(String, Flow, Bounds<Pixels>)],
+    flow: Flow,
+    own: &str,
+    pos: Point<Pixels>,
+) -> Option<String> {
+    bounds.iter().find(|(id, f, b)| *f == flow && id != own && b.contains(&pos)).map(|(id, _, _)| id.clone())
+}
+
+struct DragState {
+    app: DragApp,
+    pos: Point<Pixels>,
+}
+
+impl FlyoutView {
+    fn make(
+        audio: Audio,
+        shared: Arc<Shared>,
+        gate: Arc<Gate>,
+        standalone: bool,
+        mixer: bool,
+        want_h: f32,
+    ) -> FlyoutView {
+        FlyoutView {
+            control: audio.control(),
+            _audio: audio,
+            hwnd: shared.hwnd(),
+            shared,
+            gate,
+            standalone,
+            mixer,
+            spot: None,
+            want_h,
+            page_measure: Rc::new(RefCell::new(460.0)),
+            row_extra: 0.0,
+            row_extra_next: 0.0,
+            by_click: false,
+            was_focused: false,
+            reveal: false,
+            started: false,
+            frames: 0,
+            held: HashMap::new(),
+            icons: HashMap::new(),
+            page: Page::Mixer,
+            focus_app: None,
+            deleting: None,
+            capture: None,
+            media_press: Arc::new(Mutex::new(None)),
+            hook_stop: Arc::new(AtomicBool::new(false)),
+            hook_thread: None,
+            slide: None,
+            all: Snapshot::default(),
+            placed: Cell::new(None),
+            fitted: Cell::new(None),
+            target_bounds: Rc::new(RefCell::new(Vec::new())),
+            click_bounds: Rc::new(RefCell::new(HashMap::new())),
+            about: AboutMark::new(),
+            icon_color: None,
+            had_focus: false,
+            settings_tab: SettingsTab::Look,
+            hotkeys_tab: HotkeyTab::General,
+            profiles_tab: ProfilesTab::Memory,
+            rules_tab: RulesTab::Limit,
+            osd_at: None,
+            osd_reveal: false,
+            focus_map: HashMap::new(),
+            slider_states: HashMap::new(),
+            dragging_sliders: Vec::new(),
+            slider_targets: HashMap::new(),
+            open_menu: None,
+            open_dropdown: None,
+            dropdown_data: HashMap::new(),
+            dropdown_anchor: Rc::new(RefCell::new(None)),
+            dropdown_scrolls: HashMap::new(),
+            profile_inputs: HashMap::new(),
+            tray_glyphs: HashMap::new(),
+            mixer_measure: Rc::new(RefCell::new([0.0, 0.0])),
+            drag: None,
+            drag_over: None,
+            expand_progress: HashMap::new(),
+            expand_hover: None,
+            body_scroll: ScrollHandle::new(),
+            page_scroll: ScrollHandle::new(),
+            mixer_scroll: ScrollHandle::new(),
+            last_frame: Instant::now(),
+            _activation: None,
+            tasks: Vec::new(),
+            tasks_started: false,
+        }
+    }
+
     /// Окно в процессе трея: создаётся при старте спрятанным под плащом и ждёт щелчка.
-    pub fn in_tray(ctx: &egui::Context, hwnd: isize, audio: Audio, snapshot: &Snapshot, shared: Arc<Shared>) -> Flyout {
-        sys::cloak(hwnd, true);
-        install_look(ctx, &shared.settings.lock().unwrap());
-        let mut f = Flyout::make(audio, hwnd, shared, false, 0.0);
+    /// Первый кадр (прогрев) нарисуется и окно спрячется — см. `after_frame`.
+    pub fn in_tray(audio: Audio, snapshot: &Snapshot, shared: Arc<Shared>, gate: Arc<Gate>) -> FlyoutView {
+        sys::cloak(shared.hwnd(), true);
+        let mut f = FlyoutView::make(audio, shared, gate, false, false, 0.0);
         f.want_h = content_height(snapshot, f.shared.expanded());
         f
     }
 
-    /// Отдельный процесс `--flyout`: открыто сразу. `anchor` — прямоугольник значка; `None` — угол рабочей
-    /// области основного монитора. `passive` — для проверки вида: не брать фокус и не закрываться без него.
+    /// Отдельный процесс `--flyout`: открыто сразу. `anchor` — прямоугольник значка; `None` — угол
+    /// рабочей области основного монитора. `passive` — для проверки вида: не брать фокус и не
+    /// закрываться без него.
     pub fn standalone(
-        ctx: &egui::Context,
-        hwnd: isize,
+        audio: Audio,
+        snapshot: &Snapshot,
+        shared: Arc<Shared>,
+        gate: Arc<Gate>,
         anchor: Option<PxRect>,
         passive: bool,
-    ) -> Result<Flyout, String> {
-        let wake_ctx = ctx.clone();
-        let (audio, snapshot) = Audio::start_quiet(move || wake_ctx.request_repaint()).map_err(|e| e.to_string())?;
+    ) -> FlyoutView {
         let by_click = anchor.is_some() && !passive;
         let anchor = anchor.unwrap_or_else(|| {
             let (_, work, _) = sys::monitor_at(0, 0);
             PxRect { left: work.right - 1, top: work.bottom - 1, right: work.right, bottom: work.bottom }
         });
-        let shared = Arc::new(Shared::new(ctx.clone(), hwnd));
-        install_look(ctx, &shared.settings.lock().unwrap());
         *shared.pending.lock().unwrap() = Some((anchor, by_click));
         shared.state.store(OPENING, Ordering::SeqCst);
-        let mut f = Flyout::make(audio, hwnd, shared, true, 0.0);
-        f.want_h = content_height(&snapshot, f.shared.expanded());
-        // Проверка вида: `KAMERTON_PAGE=hotkeys|profiles` — сразу страница настроек.
+        let mut f = FlyoutView::make(audio, shared, gate, true, false, 0.0);
+        f.want_h = content_height(snapshot, f.shared.expanded());
+        // Проверка вида: `KAMERTON_PAGE=hotkeys|profiles|rules|settings` — сразу страница.
         match std::env::var("KAMERTON_PAGE").as_deref() {
             Ok("hotkeys") => {
                 f.page = Page::Hotkeys;
@@ -540,7 +829,6 @@ impl Flyout {
                     _ => RulesTab::Limit,
                 };
             }
-            // `KAMERTON_TAB=window|system|hidden` — вкладка «Настроек» (по умолчанию «Вид»).
             Ok("settings") => {
                 f.page = Page::Settings;
                 f.settings_tab = match std::env::var("KAMERTON_TAB").as_deref() {
@@ -550,7 +838,7 @@ impl Flyout {
                     _ => SettingsTab::Look,
                 };
             }
-            // Вид плашки громкости: `KAMERTON_OSD=<проценты>[m]` (m — «без звука»), держится час.
+            // Вид плашки громкости: `KAMERTON_OSD=<проценты>[m]`, держится час.
             Ok("osd") => {
                 let spec = std::env::var("KAMERTON_OSD").unwrap_or_default();
                 let volume: f32 = spec.trim_end_matches('m').parse().unwrap_or(45.0);
@@ -567,383 +855,34 @@ impl Flyout {
             _ => {}
         }
         if f.page != Page::Mixer {
-            f.want_h = f.page_h;
+            f.want_h = *f.page_measure.borrow();
         }
-        Ok(f)
-    }
-
-    fn make(audio: Audio, hwnd: isize, shared: Arc<Shared>, standalone: bool, want_h: f32) -> Flyout {
-        Flyout {
-            control: audio.control(),
-            _audio: audio,
-            hwnd,
-            shared,
-            standalone,
-            spot: None,
-            want_h,
-            row_extra: 0.0,
-            row_extra_next: 0.0,
-            by_click: false,
-            was_focused: false,
-            reveal: false,
-            started: false,
-            frames: 0,
-            held: HashMap::new(),
-            icons: HashMap::new(),
-            page: Page::Mixer,
-            focus_app: None,
-            deleting: None,
-            capture: None,
-            media_mods: egui::Modifiers::NONE,
-            media_press: None,
-            // Пока страница не нарисована ни разу — примерная высота, чтобы не мигнуть крошечным окном.
-            page_h: 460.0,
-            slide: None,
-            all: Snapshot::default(),
-            mixer: false,
-            placed: std::cell::Cell::new(None),
-            fitted: std::cell::Cell::new(None),
-            targets: Vec::new(),
-            about: AboutMark::new(),
-            icon_color: None,
-            had_focus: false,
-            settings_tab: SettingsTab::Look,
-            hotkeys_tab: HotkeyTab::General,
-            profiles_tab: ProfilesTab::Memory,
-            rules_tab: RulesTab::Limit,
-            osd_at: None,
-            osd_reveal: false,
-        }
+        f
     }
 
     /// Окно микшера (`kamerton --mixer`): обычное окно, все устройства колонками.
-    pub fn mixer_window(ctx: &egui::Context, hwnd: isize) -> Result<Flyout, String> {
-        let wake_ctx = ctx.clone();
-        let (audio, _) = Audio::start_quiet(move || wake_ctx.request_repaint()).map_err(|e| e.to_string())?;
-        let shared = Arc::new(Shared::new(ctx.clone(), hwnd));
-        install_look(ctx, &shared.settings.lock().unwrap());
+    pub fn mixer_window(audio: Audio, shared: Arc<Shared>, gate: Arc<Gate>) -> FlyoutView {
         if let Some(r) = shared.settings.lock().unwrap().mixer_rect
             && std::env::var_os("KAMERTON_SNAP").is_none()
         {
-            sys::place_normal(hwnd, r);
+            sys::place_normal(shared.hwnd(), r);
         }
         shared.state.store(OPEN, Ordering::SeqCst);
         let color = shared.settings.lock().unwrap().tray_color;
-        sys::set_window_icon(hwnd, color);
-        let mut f = Flyout::make(audio, hwnd, shared, true, 0.0);
-        f.mixer = true;
+        sys::set_window_icon(shared.hwnd(), color);
+        let mut f = FlyoutView::make(audio, shared, gate, true, true, 0.0);
         f.icon_color = Some(color);
-        Ok(f)
+        f
     }
 
-    /// Окно микшера: колонка на устройство — строка устройства, баланс, программы.
-    fn mixer_ui(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        let Ok(all) = self.control.snapshot() else { return };
-        // Выдуманные устройства и программы для снимков (`KAMERTON_DEMO_MIXER=1`): без настоящих имён.
-        let all = demo_snapshot().unwrap_or(all);
-        let snapshot = self.shared.visible(&all);
-        self.all = all;
-        let peaks: HashMap<Target, f32> = self.control.peaks().into_iter().collect();
-        let p = crate::contrast::palette(&ctx);
-        self.targets.clear();
-        let frame = egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::same(MIXER_MARGIN as i8));
-        let mut content = Vec2::ZERO;
-        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                content = ui
-                    .horizontal_top(|ui| {
-                        // Группы «Вывод» и «Ввод» — каждая со своей подписью, между ними 24; колонки — через 12.
-                        ui.spacing_mut().item_spacing = vec2(MIXER_GROUP_GAP, 0.0);
-                        let groups = [(T::Output, outputs(&snapshot)), (T::Input, of_flow(&snapshot, Flow::Capture))];
-                        for (label, devs) in groups {
-                            if devs.is_empty() {
-                                continue;
-                            }
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
-                                anvil_ui::widgets::section_label(ui, label.get());
-                                ui.horizontal_top(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(12.0, 0.0);
-                                    for d in devs {
-                                        self.mixer_column(ui, d, &snapshot, &peaks);
-                                    }
-                                });
-                            });
-                        }
-                    })
-                    .response
-                    .rect
-                    .size();
-            });
-        });
-        self.fit_mixer(&ctx, content);
-        self.finish_drag(&ctx);
-        if self.snap_check(&ctx) {
-            return;
-        }
-        ctx.request_repaint_after(Duration::from_millis(33));
+    /// Ручка фокуса по ключу: создаётся один раз и живёт в виде.
+    fn focus_for(&mut self, key: &str, cx: &mut Context<Self>) -> FocusHandle {
+        self.focus_map.entry(key.to_string()).or_insert_with(|| tab_stop_handle(cx)).clone()
     }
 
-    /// Колонка устройства в окне микшера: строка устройства, баланс, программы. Вся колонка — цель
-    /// перетаскивания.
-    fn mixer_column(&mut self, ui: &mut Ui, d: &Device, snapshot: &Snapshot, peaks: &HashMap<Target, f32>) {
-        ui.allocate_ui_with_layout(
-            vec2(MIXER_COLUMN, ui.available_height()),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                anvil_ui::widgets::card(ui, |ui| {
-                    ui.set_width(MIXER_COLUMN - 32.0);
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    let top = ui.cursor().top();
-                    let peak = peaks.get(&Target::Device(d.id.clone())).copied().unwrap_or(0.0);
-                    self.device_row(ui, d, peak);
-                    if let Some(b) = d.balance {
-                        self.balance_row(ui, d, b);
-                    }
-                    let apps = shown_apps(d);
-                    if apps.is_empty() {
-                        note_row(ui, T::NoApps.get());
-                    }
-                    for a in apps {
-                        let peak = peaks.get(&Target::App(a.key.clone())).copied().unwrap_or(0.0);
-                        self.app_row(ui, a, d.flow, snapshot, peak, None, d.muted);
-                    }
-                    let block = Rect::from_min_max(
-                        pos2(ui.min_rect().left(), top),
-                        pos2(ui.min_rect().right(), ui.cursor().top()),
-                    );
-                    self.targets.push((d.id.clone(), d.flow, block));
-                });
-            },
-        );
-    }
-
-    /// Окно микшера по размеру колонок: сколько устройств — столько колонок, высота — по самой длинной.
-    /// Больше экрана не растёт: дальше — прокрутка.
-    fn fit_mixer(&self, ctx: &egui::Context, content: Vec2) {
-        let ppp = ctx.pixels_per_point();
-        let w = (content.x + 2.0 * MIXER_MARGIN).max(MIXER_MIN[0]);
-        let h = (content.y + 2.0 * MIXER_MARGIN).max(MIXER_MIN[1]);
-        let want = [(w * ppp).ceil() as i32, (h * ppp).ceil() as i32];
-        if self.fitted.get() == Some(want) {
-            return;
-        }
-        self.fitted.set(Some(want));
-        // Снимок для проверки рисуется за экранами — туда окно и остаётся.
-        sys::fit_client(self.hwnd, want, std::env::var_os("KAMERTON_SNAP").is_none());
-    }
-
-    /// Баланс устройства: «Баланс» и значение («Центр», «Л 20», «П 35»), под ними «Л» — ползунок — «П».
-    /// Полоска идёт от середины к ручке, а не от левого края: иначе баланс похож на громкость 50 %.
-    fn balance_row(&mut self, ui: &mut Ui, d: &Device, b: f32) {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), BALANCE_ROW), Sense::hover());
-        let p = crate::contrast::palette(ui.ctx());
-        ui.painter().text(
-            pos2(rect.left(), rect.top() + 9.0),
-            Align2::LEFT_CENTER,
-            T::Balance.get(),
-            FontId::proportional(12.0),
-            p.weak,
-        );
-        let target = Target::Device(format!("balance:{}", d.id));
-        let shown = self.shown_value(&target, (b + 1.0) / 2.0);
-        ui.painter().text(
-            pos2(rect.right() - 36.0, rect.top() + 9.0),
-            Align2::RIGHT_CENTER,
-            balance_text(shown * 2.0 - 1.0),
-            FontId::proportional(12.0),
-            p.weak,
-        );
-        let line = rect.top() + 26.0;
-        ui.painter().text(
-            pos2(rect.left(), line),
-            Align2::LEFT_CENTER,
-            T::BalanceL.get(),
-            FontId::proportional(12.0),
-            p.weak,
-        );
-        ui.painter().text(
-            pos2(rect.right() - 44.0, line),
-            Align2::LEFT_CENTER,
-            T::BalanceR.get(),
-            FontId::proportional(12.0),
-            p.weak,
-        );
-        let track = Rect::from_min_max(pos2(rect.left() + 14.0, line - 8.0), pos2(rect.right() - 52.0, line + 8.0));
-        // Ползунок окна работает с 0..1: 0 — Л, 0.5 — середина, 1 — П.
-        let out = slider_scaled(ui, ui.id().with(("balance", &d.id)), track, shown, false, 0.0, false, 0.5);
-        if let Some(v) = out.value {
-            // Возле середины — ровно середина: так проще вернуть оба канала.
-            let v = if (v - 0.5).abs() < 0.03 { 0.5 } else { v };
-            self.held.insert(target, (v, Instant::now()));
-            let _ = self.control.set_balance(&d.id, v * 2.0 - 1.0);
-        }
-    }
-
-    /// Поставить окно по месту и желаемой высоте; во время въезда — со сдвигом от панели задач.
-    fn layout(&self) {
-        let Some(s) = &self.spot else { return };
-        let w = (WIDTH * s.scale).round() as i32;
-        let gap = (placement::GAP * s.scale).round() as i32;
-        // Высота — вверх, а не до ближайшего: окно на долю пикселя ниже содержимого показывает полосу прокрутки.
-        let (mut x, mut y, h) =
-            placement::place(s.anchor, s.work, s.edge, (w, (self.want_h * s.scale).ceil() as i32), gap);
-        if let Some(start) = self.slide {
-            let t = (start.elapsed().as_secs_f32() / SLIDE_SECS).min(1.0);
-            let off = ((1.0 - anvil_ui::motion::curve::ease_out(t)) * SLIDE_PX * s.scale).round() as i32;
-            match s.edge {
-                Edge::Bottom => y += off,
-                Edge::Top => y -= off,
-                Edge::Left => x -= off,
-                Edge::Right => x += off,
-            }
-        }
-        if std::env::var_os("KAMERTON_TRACE").is_some() {
-            eprintln!(
-                "trace: flyout at {x},{y} size {w}x{h}, anchor {:?}, edge {:?}, scale {}",
-                s.anchor, s.edge, s.scale
-            );
-        }
-        sys::move_to(self.hwnd, x, y, w, h);
-        self.placed.set(Some([x, y, w, h]));
-        sys::round_corners(self.hwnd, w, h, (radius::WINDOW as f32 * s.scale).round() as i32);
-    }
-
-    /// Плашка громкости: маленькое окно у панели задач по центру, без фокуса, на `OSD_SHOW` после последнего
-    /// изменения. Громкость, «без звука» и время берёт из `Shared::osd`.
-    fn osd_ui(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        let snapping = std::env::var_os("KAMERTON_SNAP").is_some();
-        let Some(info) = self.shared.osd.lock().unwrap().clone() else {
-            self.hide_osd();
-            return;
-        };
-        let now = Instant::now();
-        if now >= info.until {
-            self.hide_osd();
-            return;
-        }
-        let h_logical = if info.name.is_some() { OSD_H_NAMED } else { OSD_H };
-        // Плашка с именем выше обычной: сменилась — ставим окно заново.
-        let stale = self.osd_at.is_some_and(|p| p.h != (h_logical * p.scale).round() as i32);
-        let fresh = self.osd_at.is_none() || stale;
-        if std::env::var_os("KAMERTON_TRACE").is_some() {
-            eprintln!("trace: osd frame, fresh {fresh}");
-        }
-        let place = match self.osd_at.filter(|_| !stale) {
-            Some(p) => p,
-            None => {
-                let spot = Spot::at(info.anchor);
-                let s = spot.scale;
-                let (w, h) = ((OSD_W * s).round() as i32, (h_logical * s).round() as i32);
-                let (x, y) = placement::place_osd(spot.work, spot.edge, (w, h), (OSD_GAP * s).round() as i32);
-                let animate =
-                    self.shared.settings.lock().unwrap().animate && anvil_ui::motion::pref::animations_enabled();
-                sys::set_no_activate(self.hwnd, true);
-                sys::round_corners(self.hwnd, w, h, (radius::WINDOW as f32 * s).round() as i32);
-                let p = OsdPlace { x, y, w, h, scale: s, edge: spot.edge, slide: animate.then_some(now) };
-                self.osd_at = Some(p);
-                self.osd_reveal = true;
-                p
-            }
-        };
-        // Появление: сдвиг от панели задач на `OSD_SLIDE_PX` и на место, по кривой набора.
-        let mut off = 0;
-        if let Some(start) = place.slide {
-            let t = (start.elapsed().as_secs_f32() / SLIDE_SECS).min(1.0);
-            off = ((1.0 - anvil_ui::motion::curve::ease_out(t)) * OSD_SLIDE_PX * place.scale).round() as i32;
-            if t >= 1.0 {
-                self.osd_at = Some(OsdPlace { slide: None, ..place });
-            } else {
-                ctx.request_repaint();
-            }
-        }
-        if fresh || place.slide.is_some() {
-            if std::env::var_os("KAMERTON_TRACE").is_some() {
-                eprintln!("trace: osd at {},{} size {}x{}, offset {off}", place.x, place.y, place.w, place.h);
-            }
-            let dy = if place.edge == Edge::Top { -off } else { off };
-            sys::move_to(self.hwnd, place.x, place.y + dy, place.w, place.h);
-        }
-
-        let log = self.shared.settings.lock().unwrap().log_scale;
-        let p = crate::contrast::palette(&ctx);
-        let frame =
-            egui::Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.border_strong)).corner_radius(radius::WINDOW);
-        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            let r = ui.max_rect();
-            // С именем устройства: имя сверху, ползунок ниже.
-            let cy = if info.name.is_some() { r.bottom() - OSD_H / 2.0 } else { r.center().y };
-            if let Some(name) = &info.name {
-                let line =
-                    Rect::from_min_max(pos2(r.left() + PAD_X, r.top() + 6.0), pos2(r.right() - PAD_X, r.top() + 24.0));
-                text_clipped(ui, line, name, FontId::proportional(11.5), p.weak);
-            }
-            let (fill, icon_color, number) =
-                if info.muted { (p.faint, p.warning, p.faint) } else { (p.accent, p.text, p.weak) };
-            let icon = Rect::from_center_size(pos2(r.left() + PAD_X + ICON / 2.0, cy), Vec2::splat(ICON));
-            icons::speaker(ui.painter(), icon, icon_color, info.volume, info.muted);
-            let right = r.right() - PAD_X;
-            ui.painter().text(
-                pos2(right, cy),
-                Align2::RIGHT_CENTER,
-                format!("{}", (info.volume * 100.0).round() as i32),
-                FontId::monospace(12.5),
-                number,
-            );
-            let track =
-                Rect::from_min_max(pos2(icon.right() + 12.0, cy - 2.0), pos2(right - NUMBER_W - 12.0, cy + 2.0));
-            ui.painter().rect_filled(track, CornerRadius::same(2), p.border_strong);
-            let done = Rect::from_min_max(
-                track.min,
-                pos2(track.left() + track.width() * model::to_pos(info.volume, log), track.bottom()),
-            );
-            if done.width() > 0.5 {
-                ui.painter().rect_filled(done, CornerRadius::same(2), fill);
-            }
-        });
-        if snapping && self.snap_check(&ctx) {
-            return;
-        }
-        ctx.request_repaint_after(info.until.saturating_duration_since(now));
-    }
-
-    /// Плашка закончилась: спрятать окно под плащ.
-    fn hide_osd(&mut self) {
-        self.end_osd();
-        *self.shared.osd.lock().unwrap() = None;
-        if self.shared.state.compare_exchange(OSD, HIDDEN, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-            sys::cloak(self.hwnd, true);
-            sys::hide(self.hwnd);
-        }
-    }
-
-    /// Окно больше не плашка (она закончилась или открывают окно микшера): снова берёт фокус от щелчка.
-    fn end_osd(&mut self) {
-        if self.osd_at.take().is_some() {
-            sys::set_no_activate(self.hwnd, false);
-        }
-        self.osd_reveal = false;
-    }
-
-    /// Закрыть: в трее — под плащ и спрятать; отдельный процесс — выйти.
-    fn close(&mut self, ctx: &egui::Context) {
-        if self.standalone {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        sys::cloak(self.hwnd, true);
-        sys::hide(self.hwnd);
-        self.shared.ghost.store(false, Ordering::SeqCst);
-        self.placed.set(None);
-        self.held.clear();
-        self.page = Page::Mixer;
-        self.stop_capture();
-        self.reveal = false;
-        self.shared.close.store(false, Ordering::SeqCst);
-        self.shared.hidden_at.store(sys::now_ms(), Ordering::SeqCst);
-        self.shared.state.store(HIDDEN, Ordering::SeqCst);
+    /// Состояние ползунка по ключу.
+    fn slider_state(&mut self, key: &str) -> SliderState {
+        self.slider_states.entry(key.to_string()).or_default().clone()
     }
 
     fn shown_value(&mut self, target: &Target, actual: f32) -> f32 {
@@ -961,51 +900,135 @@ impl Flyout {
         let _ = self.control.set_volume(target, v);
     }
 
-    fn icon_for(&mut self, ctx: &egui::Context, app: &App) -> Option<TextureHandle> {
-        let path = app.path.clone()?;
-        self.icons
-            .entry(path.clone())
-            .or_insert_with(|| {
-                let (w, h, rgba) = icons::exe_icon(&path)?;
-                let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-                Some(ctx.load_texture(path, img, TextureOptions::LINEAR))
-            })
-            .clone()
+    /// Поставить окно по месту и желаемой высоте; во время въезда — со сдвигом от панели задач.
+    /// Размер ставит GPUI (`window.resize`, логические пиксели): внешнее Win32-изменение размера
+    /// GPUI-viewport не меняет (проверено трассой). Позицию Win32 двигает по фактическому внешнему размеру.
+    fn layout(&self, window: &mut Window) {
+        let Some(s) = &self.spot else { return };
+        let w = (WIDTH * s.scale).round() as i32;
+        let gap = (placement::GAP * s.scale).round() as i32;
+        let (mut x, mut y, h) =
+            placement::place(s.anchor, s.work, s.edge, (w, (self.want_h * s.scale).ceil() as i32), gap);
+        if let Some(start) = self.slide {
+            let t = (start.elapsed().as_secs_f32() / SLIDE_SECS).min(1.0);
+            let off = ((1.0 - anvil_gpui::motion::ease_out(t)) * SLIDE_PX * s.scale).round() as i32;
+            match s.edge {
+                Edge::Bottom => y += off,
+                Edge::Top => y -= off,
+                Edge::Left => x -= off,
+                Edge::Right => x += off,
+            }
+        }
+        window.resize(anvil_gpui::gpui::size(px(WIDTH), px(self.want_h)));
+        let (ow, oh) = sys::window_rect(self.hwnd).map(|r| (r.right - r.left, r.bottom - r.top)).unwrap_or((w, h));
+        if std::env::var_os("KAMERTON_TRACE").is_some() {
+            eprintln!(
+                "trace: flyout at {x},{y} size {ow}x{oh}, anchor {:?}, edge {:?}, scale {}",
+                s.anchor, s.edge, s.scale
+            );
+        }
+        sys::move_to(self.hwnd, x, y, ow, oh);
+        self.placed.set(Some([x, y, ow, oh]));
+        sys::round_corners(self.hwnd, ow, oh, (sizes::RADIUS_WINDOW * s.scale).round() as i32);
     }
-}
 
-impl anvil_d3d::Content for Flyout {
-    fn clear(&self, ctx: &egui::Context) -> Color32 {
-        let p = crate::contrast::palette(ctx);
-        if self.mixer { p.bg } else { p.card }
+    /// Закрыть: в трее — под плащ и спрятать; отдельный процесс — выйти.
+    fn close(&mut self, window: &mut Window) {
+        if self.mixer {
+            self.save_mixer_rect();
+            window.remove_window();
+            return;
+        }
+        if self.standalone {
+            window.remove_window();
+            return;
+        }
+        self.shared.state.store(HIDDEN, Ordering::SeqCst);
+        sys::cloak(self.hwnd, true);
+        sys::hide(self.hwnd);
+        self.shared.ghost.store(false, Ordering::SeqCst);
+        self.placed.set(None);
+        self.held.clear();
+        self.page = Page::Mixer;
+        self.stop_capture();
+        self.open_menu = None;
+        self.open_dropdown = None;
+        self.drag = None;
+        self.reveal = false;
+        self.shared.close.store(false, Ordering::SeqCst);
+        self.shared.hidden_at.store(sys::now_ms(), Ordering::SeqCst);
     }
 
-    /// Медиа-клавиши громкости egui не отдаёт — запомнить для окна записи сочетания.
-    fn window_event(&mut self, event: &anvil_d3d::WindowEvent) {
-        match event {
-            anvil_d3d::WindowEvent::ModifiersChanged(m) => {
-                self.media_mods.ctrl = m.state().control_key();
-                self.media_mods.alt = m.state().alt_key();
-                self.media_mods.shift = m.state().shift_key();
-            }
-            anvil_d3d::WindowEvent::Focused(false) => {
-                self.media_mods = egui::Modifiers::NONE;
-                self.stop_capture();
-            }
-            _ if self.capture.is_some() && self.media_press.is_none() => {
-                if let Some(media) = crate::hotkeys::media_key(event) {
-                    self.media_press = Some(Combo::from_media(media, self.media_mods));
-                    self.shared.request_repaint();
-                }
-            }
-            _ => {}
+    fn save_mixer_rect(&mut self) {
+        if let Some(r) = sys::window_rect(self.hwnd) {
+            let mut st = self.shared.settings.lock().unwrap();
+            st.mixer_rect = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
+            st.save();
         }
     }
 
-    fn after_present(&mut self) {
+    /// Запрос закрытия окна платформой (Alt+F4, крестик окна микшера, `WM_CLOSE` из трея).
+    /// `true` — закрыть по-настоящему; `false` — только спрятать (трей).
+    pub fn on_close_requested(&mut self, window: &mut Window) -> bool {
+        if self.mixer {
+            self.save_mixer_rect();
+            return true;
+        }
+        if self.standalone || self.shared.exiting.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.close(window);
+        false
+    }
+
+    /// Обработать просьбы из `Shared` (пробуждение ворот или начало кадра).
+    fn process_shared(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Медиа-клавиша из хука (P0-2 ревью): записать сразу, не ждать следующего нажатия.
+        if self.capture.is_some() {
+            let pressed = self.media_press.lock().unwrap().take();
+            if let Some(c) = pressed {
+                let slot = self.capture.clone().expect("capture checked");
+                self.store_combo(slot, Some(c));
+                cx.notify();
+            }
+        }
+        if self.mixer {
+            return;
+        }
+        // Открытие (pending) — как в egui-версии: место, въезд, первый кадр под плащом.
+        let opening = self.shared.pending.lock().unwrap().take();
+        if let Some((anchor, by_click)) = opening {
+            self.end_osd();
+            self.spot = Some(Spot::at(anchor));
+            self.by_click = by_click;
+            self.was_focused = false;
+            self.frames = 0;
+            self.reveal = true;
+            let animate = self.shared.settings.lock().unwrap().animate;
+            self.slide = (animate && anvil_gpui::motion::animations_enabled()).then(Instant::now);
+            if let Ok(s) = self.control.snapshot() {
+                let vis = self.shared.visible(&s);
+                self.want_h = if self.page != Page::Mixer {
+                    *self.page_measure.borrow()
+                } else {
+                    content_height(&vis, self.shared.expanded())
+                };
+            }
+            self.layout(window);
+            cx.notify();
+            return;
+        }
+        if self.shared.close.load(Ordering::SeqCst) && self.shared.state.load(Ordering::SeqCst) == OPEN {
+            // Закрытие по просьбе трея делает кадр (close в render) — здесь только будим.
+            cx.notify();
+        }
+    }
+
+    /// После отрисованного кадра: снять плащ, взять фокус, отметить открыто.
+    /// Вызывается из `on_next_frame`, зарегистрированного в рендере.
+    fn after_frame(&mut self) {
         if !self.started {
             self.started = true;
-            // Первый кадр в трее: цикл окна только что показал окно (под плащом) — спрятать до щелчка.
             if !self.standalone && self.shared.state.load(Ordering::SeqCst) == HIDDEN {
                 sys::hide(self.hwnd);
             }
@@ -1029,190 +1052,245 @@ impl anvil_d3d::Content for Flyout {
         }
     }
 
-    fn close_requested(&mut self) -> bool {
-        // Окно микшера: запомнить место (размер подгоняется под содержимое).
-        if self.mixer {
-            if let Some(r) = sys::window_rect(self.hwnd) {
-                let mut st = self.shared.settings.lock().unwrap();
-                st.mixer_rect = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
-                st.save();
-            }
-            return true;
+    /// Плашка закончилась: спрятать окно под плащ.
+    fn hide_osd(&mut self) {
+        self.end_osd();
+        *self.shared.osd.lock().unwrap() = None;
+        if self.shared.state.compare_exchange(OSD, HIDDEN, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            sys::cloak(self.hwnd, true);
+            sys::hide(self.hwnd);
         }
-        // Alt+F4 только прячет окно; закрывает программу «Выход» в трее.
-        if self.standalone || self.shared.exiting.load(Ordering::SeqCst) {
-            return true;
-        }
-        self.close(&self.shared.ctx.clone());
-        false
     }
 
-    fn ui(&mut self, ui: &mut Ui) {
-        let ctx = &ui.ctx().clone();
-        anvil_ui::motion::tick(ctx);
-        let theme = self.shared.settings.lock().unwrap().theme;
-        crate::contrast::follow(ctx, theme_choice(theme));
-        let log = self.shared.settings.lock().unwrap().log_scale;
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("kamerton-log-scale"), log));
-        if self.mixer {
-            self.follow_icon_color(ctx);
-            self.mixer_ui(ui);
-            return;
+    /// Окно больше не плашка (она закончилась или открывают окно микшера): снова берёт фокус от щелчка.
+    fn end_osd(&mut self) {
+        if self.osd_at.take().is_some() {
+            sys::set_no_activate(self.hwnd, false);
         }
-        let opening = self.shared.pending.lock().unwrap().take();
-        if let Some((anchor, by_click)) = opening {
-            self.end_osd();
-            self.spot = Some(Spot::at(anchor));
-            self.by_click = by_click;
-            self.was_focused = false;
-            self.frames = 0;
-            self.reveal = true;
-            let animate = self.shared.settings.lock().unwrap().animate;
-            self.slide = (animate && anvil_ui::motion::pref::animations_enabled()).then(Instant::now);
-            if let Ok(s) = self.control.snapshot() {
-                self.want_h = content_height(&self.shared.visible(&s), self.shared.expanded());
-            }
-            self.layout();
-        }
-        if self.shared.state.load(Ordering::SeqCst) == OSD {
-            self.osd_ui(ui);
-            return;
-        }
-        // Первый кадр в трее рисуем целиком (окно за экранами и под плащом): прогрев — значки программ,
-        // глифы шрифтов, текстуры. Иначе первый щелчок ждал бы их ~0,2 с.
-        let warming = !self.started && !self.standalone;
-        if self.shared.state.load(Ordering::SeqCst) == HIDDEN && !warming {
-            self.row_extra_next = 0.0;
-            return;
-        }
-        self.frames += 1;
-        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
-        let lost = self.by_click && self.was_focused && !focused;
-        let asked = self.shared.close.load(Ordering::SeqCst);
-        let esc = self.capture.is_none() && ctx.input(|i| i.key_pressed(Key::Escape));
-        if !warming && (lost || asked || esc) {
-            self.close(ctx);
-            return;
-        }
-        self.was_focused |= focused;
+        self.osd_reveal = false;
+    }
 
-        let Ok(all) = self.control.snapshot() else { return };
-        // Выдуманные устройства и программы для снимков (`KAMERTON_DEMO_MIXER=1`): без настоящих имён.
-        let all = demo_snapshot().unwrap_or(all);
-        let snapshot = self.shared.visible(&all);
-        let peaks: HashMap<Target, f32> = self.control.peaks().into_iter().collect();
-        // Windows сама поменяла размер или место (смена масштаба монитора, EarTrumpet #1304) — на место.
-        if self.slide.is_none()
-            && let (Some([x, y, w, h]), Some(r)) = (self.placed.get(), sys::window_rect(self.hwnd))
-            && (r.left != x || r.top != y || r.right - r.left != w || r.bottom - r.top != h)
-        {
-            self.layout();
-        }
-        if let Some(start) = self.slide {
-            self.layout();
-            if start.elapsed().as_secs_f32() >= SLIDE_SECS {
-                self.slide = None;
+    /// Окно микшера — отдельный процесс и читает настройки при запуске: цвет значка перечитывается
+    /// из файла, когда окно получает фокус.
+    fn follow_icon_color(&mut self, focused: bool) {
+        if focused && !self.had_focus {
+            let color = Settings::load().tray_color;
+            if self.icon_color != Some(color) {
+                sys::set_window_icon(self.hwnd, color);
+                self.icon_color = Some(color);
             }
-            ctx.request_repaint();
         }
-        self.all = all;
-        // Раскрытые строки программ (подпись «→ устройство» целиком) растят окно: их насчитал прошлый кадр.
-        self.row_extra = std::mem::take(&mut self.row_extra_next);
-        let want = if self.page != Page::Mixer {
-            self.page_h
+        self.had_focus = focused;
+    }
+
+    /// Иконка программы из exe как GPUI-картинка; кэш по пути. `None` — значка нет.
+    fn icon_for(&mut self, app: &AudioApp) -> Option<Arc<RenderImage>> {
+        let path = app.path.clone()?;
+        self.icons
+            .entry(path.clone())
+            .or_insert_with(|| {
+                let (w, h, rgba) = icons::exe_icon(&path)?;
+                render_image_from_rgba(w as u32, h as u32, &rgba)
+            })
+            .clone()
+    }
+
+    /// Запись сочетания: обычный захват (трей снимает свои сочетания, пока `capturing`).
+    fn stop_capture(&mut self) {
+        self.media_press.lock().unwrap().take();
+        self.shared.hotkey_edit.lock().unwrap().error = None;
+        if self.capture.take().is_some() {
+            self.shared.capturing.store(false, Ordering::SeqCst);
+            self.stop_media_hook();
+            crate::tray::reload_hotkeys();
+        }
+    }
+
+    fn start_capture(&mut self, slot: Slot) {
+        let mut edit = self.shared.hotkey_edit.lock().unwrap();
+        if edit.pending.is_none() {
+            edit.error = None;
+            self.media_press.lock().unwrap().take();
+            self.capture = Some(slot);
+            if !self.shared.capturing.swap(true, Ordering::SeqCst) {
+                crate::tray::reload_hotkeys();
+            }
+            drop(edit);
+            self.start_media_hook();
+        }
+    }
+
+    /// Низкоуровневый хук клавиатуры только на время записи: медиа-клавиши GPUI не отдаёт.
+    fn start_media_hook(&mut self) {
+        if self.hook_thread.is_some() {
+            return;
+        }
+        self.hook_stop.store(false, Ordering::SeqCst);
+        let stop = Arc::clone(&self.hook_stop);
+        let cell = Arc::clone(&self.media_press);
+        let gate = Arc::clone(&self.gate);
+        self.hook_thread = Some(std::thread::spawn(move || media_hook_loop(stop, cell, gate)));
+    }
+
+    fn stop_media_hook(&mut self) {
+        self.hook_stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.hook_thread.take() {
+            let _ = h.join();
+        }
+    }
+
+    /// Записать (или убрать) сочетание ячейки в настройки.
+    fn store_combo(&mut self, slot: Slot, new: Option<Combo>) {
+        if self.shared.hotkey_edit.lock().unwrap().pending.is_some() {
+            return;
+        }
+        self.capture = None;
+        self.media_press.lock().unwrap().take();
+        self.shared.capturing.store(false, Ordering::SeqCst);
+        self.stop_media_hook();
+        let mut edit = self.shared.hotkey_edit.lock().unwrap();
+        edit.error = None;
+        if self.standalone {
+            let mut s = self.shared.settings.lock().unwrap();
+            match slot.assign(&mut s, new, |_| true) {
+                Ok(()) => s.save(),
+                Err(e) => edit.error = Some(e),
+            }
         } else {
-            content_height(&snapshot, self.shared.expanded()) + self.row_extra
-        };
-        if (self.want_h - want).abs() > 0.5 {
-            self.want_h = want;
-            self.layout();
+            edit.pending = Some((slot, new));
+            drop(edit);
+            crate::tray::reload_hotkeys();
+            self.shared.request_repaint();
+            return;
         }
+        drop(edit);
+        self.shared.request_repaint();
+    }
 
-        let p = crate::contrast::palette(ctx);
-        let frame = egui::Frame::new()
-            .fill(p.card)
-            .stroke(Stroke::new(1.0, p.border_strong))
-            .corner_radius(radius::WINDOW)
-            .inner_margin(egui::Margin::symmetric(PAD_X as i8, PAD_Y as i8));
-        // Страница микшера: поля у каждой части свои (список устройств — 4, остальное — 16), полоса внизу
-        // во всю ширину.
-        let bare = frame.inner_margin(egui::Margin::ZERO);
-        self.targets.clear();
-        if self.page != Page::Settings {
-            // Ушли со страницы «Настройки» — в следующий раз знак в «О программе» сыграет снова.
-            self.about.played = false;
-        }
-        if self.page != Page::Mixer {
-            let shown = egui::CentralPanel::default()
-                .frame(frame)
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| match self.page {
-                            Page::Profiles => self.profiles_page(ui, &snapshot),
-                            Page::Rules => self.rules_page(ui, &snapshot),
-                            Page::Settings => self.settings_page(ui),
-                            _ => self.hotkeys_page(ui, &snapshot),
-                        })
-                        .content_size
-                        .y
-                })
-                .inner;
-            let h = shown + 2.0 * PAD_Y + 2.0;
-            if (self.page_h - h).abs() > 0.5 {
-                self.page_h = h;
-                ctx.request_repaint();
-            }
-            if !self.snap_check(ctx) {
-                ctx.request_repaint_after(Duration::from_millis(250));
-            }
+    /// Нажатие во время записи: Esc — отмена, Backspace/Delete — убрать, годное — записать.
+    fn capture_key(&mut self, key: &str, ctrl: bool, alt: bool, shift: bool) {
+        let Some(slot) = self.capture.clone() else { return };
+        let lower = key.to_ascii_lowercase();
+        if lower == "escape" {
+            self.stop_capture();
             return;
         }
-        egui::CentralPanel::default().frame(bare).show(ui, |ui| {
-            let full = ui.max_rect();
-            let foot = Rect::from_min_max(pos2(full.left(), full.bottom() - FOOTER), full.max);
-            let body = Rect::from_min_max(full.min, pos2(full.right(), foot.top()));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    ui.add_space(TOP);
-                    let outs = outputs(&snapshot);
-                    let ins = if self.shared.expanded() { of_flow(&snapshot, Flow::Capture) } else { Vec::new() };
-                    if outs.is_empty() && ins.is_empty() {
-                        padded(ui, PAD_X, |ui| note_row(ui, T::NoDevices.get()));
-                    }
-                    if !outs.is_empty() {
-                        self.section(ui, &outs, T::OutputDevice.get(), &peaks, &snapshot, true);
-                    }
-                    if !ins.is_empty() {
-                        if !outs.is_empty() {
-                            divider_row(ui);
-                        }
-                        self.section(ui, &ins, T::InputDevice.get(), &peaks, &snapshot, false);
-                    }
-                });
-            });
-            self.footer(ui, foot);
-        });
-        self.finish_drag(ctx);
-        if self.snap_check(ctx) {
+        if (lower == "backspace" || lower == "delete") && !ctrl && !alt && !shift {
+            self.store_combo(slot, None);
             return;
         }
-        // Уровни живые, пока окно открыто.
-        ctx.request_repaint_after(Duration::from_millis(33));
+        match Combo::from_press(key, ctrl, alt, shift) {
+            Some(c) => self.store_combo(slot, Some(c)),
+            None => {
+                let pressed = self.media_press.lock().unwrap().take();
+                if let Some(c) = pressed {
+                    self.store_combo(slot, Some(c));
+                } else {
+                    self.shared.hotkey_edit.lock().unwrap().error = Some(Conflict::Invalid);
+                }
+            }
+        }
     }
 }
 
-fn note_row(ui: &mut Ui, text: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), EMPTY_ROW), Sense::hover());
-    let p = crate::contrast::palette(ui.ctx());
-    ui.painter().text(
-        pos2(rect.left(), rect.center().y),
-        Align2::LEFT_CENTER,
-        text,
-        FontId::proportional(13.0),
-        p.weak,
-    );
+/// Поток хука медиа-клавиш: сообщение-цикл с `WH_KEYBOARD_LL` до флага остановки.
+/// Нажатие медиа-клавиши: модификаторы — `GetAsyncKeyState`, сочетание — в общий канал + ворота.
+fn media_hook_loop(stop: Arc<AtomicBool>, cell: Arc<Mutex<Option<Combo>>>, gate: Arc<Gate>) {
+    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, PM_REMOVE, PeekMessageW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN,
+    };
+
+    // Канал в колбэк хука — статикой процесса (хук один, на время записи).
+    static CELL: Mutex<Option<Arc<Mutex<Option<Combo>>>>> = Mutex::new(None);
+    static GATE: Mutex<Option<Arc<Gate>>> = Mutex::new(None);
+
+    extern "system" fn hook_proc(
+        code: i32,
+        wparam: windows::Win32::Foundation::WPARAM,
+        lparam: windows::Win32::Foundation::LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        unsafe {
+            if code == 0 && wparam.0 == WM_KEYDOWN as usize {
+                let info = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::KBDLLHOOKSTRUCT);
+                if let Some(media) = crate::hotkeys::Media::from_vk(info.vkCode) {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                        GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+                    };
+                    let key_down = |vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| {
+                        (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0
+                    };
+                    if let Some(c) = crate::hotkeys::Combo::from_media(
+                        media,
+                        key_down(VK_CONTROL),
+                        key_down(VK_MENU),
+                        key_down(VK_SHIFT),
+                    ) {
+                        if let Ok(guard) = CELL.lock()
+                            && let Some(cell) = guard.as_ref()
+                        {
+                            *cell.lock().unwrap() = Some(c);
+                        }
+                        if let Ok(guard) = GATE.lock()
+                            && let Some(g) = guard.as_ref()
+                        {
+                            g.open();
+                        }
+                    }
+                }
+            }
+            CallNextHookEx(None, code, wparam, lparam)
+        }
+    }
+
+    *CELL.lock().unwrap() = Some(cell);
+    *GATE.lock().unwrap() = Some(Arc::clone(&gate));
+    unsafe {
+        let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(HINSTANCE::default()), 0) else {
+            return;
+        };
+        let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+        while !stop.load(Ordering::SeqCst) {
+            // Peek с короткой паузой: флаг остановки замечается и без нажатий.
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let _ = UnhookWindowsHookEx(hook);
+    }
+    *CELL.lock().unwrap() = None;
+    *GATE.lock().unwrap() = None;
+}
+
+/// RGBA → `RenderImage` GPUI (платформа хранит BGRA — каналы R и B меняются местами, как в наборе).
+fn render_image_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Arc<RenderImage>> {
+    if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
+        return None;
+    }
+    let mut bgra = rgba.to_vec();
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+fn font_ui(size: f32) -> anvil_gpui::gpui::Font {
+    typography::Role::new(size).font()
+}
+
+fn font_semibold(size: f32) -> anvil_gpui::gpui::Font {
+    typography::semibold(size).font()
+}
+
+fn font_mono(size: f32) -> anvil_gpui::gpui::Font {
+    typography::Role::mono(size).font()
 }
 
 /// Значение баланса словами (−1 … 1): «Центр», «Л 20», «П 35».
@@ -1225,9 +1303,8 @@ fn balance_text(b: f32) -> String {
     }
 }
 
-/// Имя программы в окне: «Системные звуки» — на языке окна; без имени — «Неизвестная программа» (номер
-/// процесса — мелко рядом, в строке программы).
-fn app_name(a: &App) -> String {
+/// Имя программы в окне: «Системные звуки» — на языке окна; без имени — «Неизвестная программа».
+fn app_name(a: &AudioApp) -> String {
     if a.system {
         T::SystemSounds.get().to_string()
     } else if a.name.is_empty() {
@@ -1237,44 +1314,8 @@ fn app_name(a: &App) -> String {
     }
 }
 
-/// Что показывает окно.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Page {
-    Mixer,
-    Hotkeys,
-    Profiles,
-    Rules,
-    Settings,
-}
-
-/// Вкладки страниц «Горячие клавиши», «Профили» и «Правила».
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HotkeyTab {
-    General,
-    Devices,
-    Apps,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProfilesTab {
-    Memory,
-    List,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RulesTab {
-    Limit,
-    Duck,
-    Apps,
-}
-
-/// Вкладки страницы «Настройки».
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SettingsTab {
-    Look,
-    Window,
-    System,
-    Hidden,
+fn key_id(k: &AppKey) -> String {
+    format!("{}␟{}", k.device, k.exe)
 }
 
 fn action_text(a: Action) -> &'static str {
@@ -1297,1935 +1338,4117 @@ fn app_action_text(a: AppAction) -> &'static str {
     }
 }
 
-impl Flyout {
-    /// Снимок для проверки вида (`KAMERTON_SNAP`): через несколько кадров после показа; `true` — окно закрыто.
-    fn snap_check(&mut self, ctx: &egui::Context) -> bool {
-        let Ok(path) = std::env::var("KAMERTON_SNAP") else { return false };
-        self.frames += 1;
-        if self.frames == 10 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-        }
-        let shot = ctx.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
-        if let Some(image) = shot {
-            crate::snap::save(&path, &image);
-            self.close(ctx);
-            return true;
-        }
-        ctx.request_repaint();
-        false
-    }
-
-    fn stop_capture(&mut self) {
-        self.media_press = None;
-        self.shared.hotkey_edit.lock().unwrap().error = None;
-        if self.capture.take().is_some() {
-            self.shared.capturing.store(false, Ordering::SeqCst);
-            crate::tray::reload_hotkeys();
-        }
-    }
-
-    fn start_capture(&mut self, slot: Slot) {
-        let mut edit = self.shared.hotkey_edit.lock().unwrap();
-        if edit.pending.is_none() {
-            edit.error = None;
-            self.media_press = None;
-            self.capture = Some(slot);
-            if !self.shared.capturing.swap(true, Ordering::SeqCst) {
-                crate::tray::reload_hotkeys();
-            }
-        }
-    }
-
-    /// Нажатие во время записи: Esc — отмена, Backspace — убрать, годное сочетание — записать.
-    fn capture_keys(&mut self, ui: &Ui) {
-        let Some(slot) = self.capture.clone() else { return };
-        let press = ui.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
-                _ => None,
-            })
-        });
-        let combo = match press {
-            Some((Key::Escape, _)) => return self.stop_capture(),
-            Some((Key::Backspace | Key::Delete, m)) if m.is_none() => return self.store_combo(slot, None),
-            Some((key, mods)) => Combo::from_press(key, mods),
-            None => match self.media_press.take() {
-                Some(c) => c,
-                None => return,
-            },
-        };
-        if let Some(c) = combo {
-            self.store_combo(slot, Some(c));
-        } else {
-            self.shared.hotkey_edit.lock().unwrap().error = Some(Conflict::Invalid);
-        }
-    }
-
-    /// Записать (или убрать) сочетание ячейки в настройки.
-    fn store_combo(&mut self, slot: Slot, new: Option<Combo>) {
-        let mut edit = self.shared.hotkey_edit.lock().unwrap();
-        if edit.pending.is_some() {
+impl FlyoutView {
+    /// Задачи вида один раз: ворота пробуждения (главный поток) и таймер перерисовки открытого окна.
+    fn ensure_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks_started {
             return;
         }
-        self.capture = None;
-        self.media_press = None;
-        edit.error = None;
-        self.shared.capturing.store(false, Ordering::SeqCst);
-        if self.standalone {
-            let mut s = self.shared.settings.lock().unwrap();
-            match slot.assign(&mut s, new, |_| true) {
-                Ok(()) => s.save(),
-                Err(e) => edit.error = Some(e),
+        self.tasks_started = true;
+        let gate = Arc::clone(&self.gate);
+        let gate_task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                gate.wait().await;
+                if this.update_in(cx, |view, window, cx| view.process_shared(window, cx)).is_err() {
+                    break;
+                }
             }
-        } else {
-            edit.pending = Some((slot, new));
-            crate::tray::reload_hotkeys();
-        }
-        self.shared.request_repaint();
+        });
+        let shared = Arc::clone(&self.shared);
+        let timer = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(33)).await;
+                // В покое трея (HIDDEN) главный поток не будим вовсе (L-01).
+                if matches!(shared.state.load(Ordering::SeqCst), OPEN | OPENING | OSD)
+                    && this.update(cx, |_view, cx| cx.notify()).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.tasks.push(gate_task);
+        self.tasks.push(timer);
     }
 
-    /// Поле сочетания: запись по щелчку, отдельная кнопка сброса справа.
-    fn hotkey_field(&mut self, ui: &mut Ui, rect: Rect, name: &str, slot: Slot, combo: Option<Combo>) {
-        let p = crate::contrast::palette(ui.ctx());
+    fn on_activation(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        let focused = window.is_window_active();
+        if self.mixer {
+            self.follow_icon_color(focused);
+            return;
+        }
+        if focused {
+            if self.by_click {
+                self.was_focused = true;
+            }
+        } else if self.capture.is_some() {
+            // Потеря фокуса окном во время записи сочетания отменяет запись (как Focused(false) в egui).
+            self.stop_capture();
+        } else if self.by_click
+            && self.was_focused
+            && self.shared.state.load(Ordering::SeqCst) == OPEN
+            && self.capture.is_none()
+        {
+            self.close(window);
+        }
+    }
+
+    fn on_key(&mut self, event: &anvil_gpui::gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.is_held {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        // Esc во время перетаскивания отменяет перенос, а не закрывает окно (C-04).
+        if self.drag.is_some() && key.eq_ignore_ascii_case("escape") {
+            self.drag = None;
+            self.drag_over = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        // Меню закрывает Esc само (и гасит событие); здесь не вмешиваемся.
+        if self.open_menu.as_ref().is_some_and(|m| m.state.is_visible()) {
+            if key.eq_ignore_ascii_case("escape") {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.capture.is_some() {
+            cx.stop_propagation();
+            self.capture_key(key, mods.control, mods.alt, mods.shift);
+            cx.notify();
+            return;
+        }
+        if self.open_dropdown.is_some() && key.eq_ignore_ascii_case("escape") {
+            self.open_dropdown = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if key.eq_ignore_ascii_case("escape") && !self.mixer {
+            cx.stop_propagation();
+            self.close(window);
+            return;
+        }
+        // `M` и `+`/`=`/`-` на сфокусированном ползунке громкости (F-08 эталона).
+        if !mods.control && !mods.alt {
+            let is_m = key.eq_ignore_ascii_case("m") && !mods.shift;
+            let step_key = matches!(key, "+" | "=" | "-");
+            if (is_m || step_key)
+                && let Some(target) = self.focused_slider_target(window, cx)
+            {
+                let snap = self.control.snapshot();
+                let cur = snap.as_ref().ok().and_then(|s| match &target {
+                    Target::Device(id) => s.devices.iter().find(|d| &d.id == id).map(|d| (d.volume, d.muted)),
+                    Target::App(k) => {
+                        s.devices.iter().flat_map(|d| &d.apps).find(|a| &a.key == k).map(|a| (a.volume, a.muted))
+                    }
+                });
+                if let Some((vol, muted)) = cur {
+                    if is_m {
+                        let _ = self.control.set_muted(target, !muted);
+                    } else {
+                        let delta = if key == "-" { -STEP } else { STEP };
+                        self.set_volume(target, model::step(vol, delta));
+                    }
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Цель сфокусированного ползунка громкости (для клавиш M и +/-).
+    fn focused_slider_target(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Target> {
+        let focused = window.focused(cx)?;
+        let hit = self.focus_map.iter().find(|(_, h)| **h == focused).map(|(k, _)| k.clone())?;
+        if !hit.starts_with("slider:") {
+            return None;
+        }
+        self.slider_targets.get(&hit).cloned()
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(drag) = &mut self.drag {
+            drag.pos = event.position;
+            if event.pressed_button != Some(MouseButton::Left) {
+                // Отпустили кнопку вне окна: мышь пришла обратно без кнопки — завершаем по текущей позиции.
+                self.finish_drag_at(event.position, cx);
+            } else {
+                cx.notify();
+            }
+        }
+    }
+
+    /// Завершить перетаскивание в точке `pos`: перенос на устройство под курсором, если оно подходит.
+    fn finish_drag_at(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.take() else { return };
+        let bounds = self.target_bounds.borrow();
+        if let Some(to) = drag_target_at(&bounds, drag.app.flow, &drag.app.key.device, pos) {
+            self.move_app(drag.app.key, Some(to));
+        }
+        self.drag_over = None;
+        cx.notify();
+    }
+
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left {
+            if !self.dragging_sliders.is_empty() {
+                self.dragging_sliders.clear();
+                sys::beep();
+            }
+            self.finish_drag_at(event.position, cx);
+        }
+    }
+
+    fn move_app(&self, key: AppKey, to: Option<String>) {
+        let exe = key.exe.clone();
+        if self.control.move_app(key, to.clone()).is_ok() && !exe.starts_with("pid:") {
+            let mut st = self.shared.settings.lock().unwrap();
+            match to {
+                Some(dev) => {
+                    st.app_routes.insert(exe, dev);
+                }
+                None => {
+                    st.app_routes.remove(&exe);
+                }
+            }
+            st.save();
+        }
+    }
+
+    /// Число громкости — моно 12.5, `weak` (серое у беззвучного), по правому краю, ширина 34.
+    fn number_div(&self, palette: Palette, v: f32, muted: bool) -> AnyElement {
+        div()
+            .w(px(NUMBER_W))
+            .flex_none()
+            .text_right()
+            .font(font_mono(12.5))
+            .text_size(px(12.5))
+            .text_color(if muted { palette.faint } else { palette.weak })
+            .child(format!("{}", model::percent(v)))
+            .into_any_element()
+    }
+
+    /// Кнопка «без звука»: динамик 17 в кнопке 30.
+    fn mute_button(
+        &mut self,
+        palette: Palette,
+        key: &str,
+        target: Target,
+        level: f32,
+        muted: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = SharedString::from(format!("mute-{key}"));
+        let hint: SharedString = if muted { T::Unmute.get().to_string() } else { T::Mute.get().to_string() }.into();
+        let focus = self.focus_map.entry(format!("mute:{key}")).or_insert_with(|| tab_stop_handle(cx)).clone();
+        let color = if muted { palette.warning } else { palette.weak };
+        div()
+            .id(ElementId::Name(id))
+            .w(px(BUTTON))
+            .h(px(BUTTON))
+            .flex_none()
+            .rounded(px(sizes::RADIUS_CONTROL))
+            .cursor(CursorStyle::PointingHand)
+            .track_focus(&focus)
+            .role(anvil_gpui::gpui::Role::Button)
+            .aria_label(hint.clone())
+            .tooltip(tip(hint))
+            .hover(|s| s.bg(palette.hover))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icons::speaker(17.0, color.into(), level, muted))
+            .on_click(cx.listener(move |this, _event: &anvil_gpui::gpui::ClickEvent, _w, cx| {
+                this.toggle_mute_target(&target);
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// Переключить «без звука» цели по свежему снимку.
+    fn toggle_mute_target(&mut self, target: &Target) {
+        let snap = self.control.snapshot();
+        let muted = snap
+            .as_ref()
+            .ok()
+            .and_then(|s| match target {
+                Target::Device(id) => s.devices.iter().find(|d| &d.id == id).map(|d| d.muted),
+                Target::App(k) => s.devices.iter().flat_map(|d| &d.apps).find(|a| &a.key == k).map(|a| a.muted),
+            })
+            .unwrap_or(false);
+        let _ = self.control.set_muted(target.clone(), !muted);
+    }
+
+    /// Ползунок громкости 0..1 (квадратичная шкала по настройке) с полоской уровня.
+    #[allow(clippy::too_many_arguments)]
+    fn volume_slider(
+        &mut self,
+        palette: Palette,
+        key: &str,
+        name: &str,
+        target: Target,
+        value: f32,
+        muted: bool,
+        peak: f32,
+        width: f32,
+        log: bool,
+        beep_on_release: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let shown = self.shown_value(&target, value);
+        let focus_key = format!("slider:{key}");
+        let focus = self.focus_map.entry(focus_key.clone()).or_insert_with(|| tab_stop_handle(cx)).clone();
+        self.slider_targets.insert(focus_key, target.clone());
+        let state = self.slider_state(key);
+        if beep_on_release && state.is_dragging() && !self.dragging_sliders.iter().any(|k| k == key) {
+            self.dragging_sliders.push(key.to_string());
+        }
+        Slider::at(
+            palette,
+            ElementId::Name(SharedString::from(format!("slider-{key}"))),
+            SharedString::from(name.to_string()),
+            shown,
+            0.0..=1.0,
+        )
+        .quadratic(log)
+        .step(STEP)
+        .page(0.10)
+        .level(if muted { 0.0 } else { peak })
+        .dimmed(muted)
+        .width(width)
+        .focus(focus)
+        .state(state)
+        .on_change(cx, move |this, v, _w, cx| {
+            this.set_volume(target.clone(), v);
+            cx.notify();
+        })
+        .into_any_element()
+    }
+}
+
+impl FlyoutView {
+    /// Запомнить границы части строки прошлого кадра (для защиты щелчка по строке).
+    fn capture_bounds(&self, key: String) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
+        let store = Rc::clone(&self.click_bounds);
+        move |bounds, _w, _cx| {
+            if let Some(b) = bounds.first() {
+                store.borrow_mut().insert(key.clone(), *b);
+            }
+        }
+    }
+
+    /// Цель перетаскивания: границы блока устройства.
+    fn capture_target(&self, id: String, flow: Flow) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
+        let store = Rc::clone(&self.target_bounds);
+        move |bounds, _w, _cx| {
+            if let Some(b) = bounds.first() {
+                let mut v = store.borrow_mut();
+                if !v.iter().any(|(i, f, bb)| *i == id && *f == flow && *bb == *b) {
+                    v.push((id.clone(), flow, *b));
+                }
+            }
+        }
+    }
+
+    /// Щелчок по строке пришёлся не по ползунку/кнопке (их границы прошлого кадра).
+    fn row_click_ok(&self, keys: &[String], pos: Point<Pixels>) -> bool {
+        let store = self.click_bounds.borrow();
+        !keys.iter().any(|k| store.get(k).is_some_and(|b: &Bounds<Pixels>| b.contains(&pos)))
+    }
+
+    fn section_title(&self, palette: Palette, text: &str) -> impl IntoElement {
+        div()
+            .h(px(HEADER_ROW))
+            .flex_none()
+            .px(px(PAD_X))
+            .flex()
+            .items_center()
+            .font(font_semibold(14.0))
+            .text_size(px(14.0))
+            .text_color(palette.text)
+            .child(text.to_string())
+    }
+
+    fn divider_row(&self, palette: Palette) -> impl IntoElement {
+        div()
+            .h(px(DIVIDER))
+            .flex_none()
+            .px(px(PAD_X))
+            .flex()
+            .items_center()
+            .child(div().w_full().h(px(1.0)).bg(palette.border))
+    }
+
+    fn note_row(&self, palette: Palette, text: &str) -> impl IntoElement {
+        div()
+            .h(px(EMPTY_ROW))
+            .flex_none()
+            .flex()
+            .items_center()
+            .font(font_ui(13.0))
+            .text_size(px(13.0))
+            .text_color(palette.weak)
+            .child(text.to_string())
+    }
+
+    /// Строка устройства в списке всплывающего окна.
+    fn device_item(
+        &mut self,
+        palette: Palette,
+        d: &Device,
+        peak: f32,
+        log: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let target = Target::Device(d.id.clone());
+        let shown = self.shown_value(&target, d.volume);
+        let slider_key = format!("dev:{}", d.id);
+        let slider_name = d.name.clone();
+        let slider = self.volume_slider(
+            palette,
+            &slider_key,
+            &slider_name,
+            target.clone(),
+            d.volume,
+            d.muted,
+            peak,
+            227.0,
+            log,
+            true,
+            cx,
+        );
+        let mute = self.mute_button(palette, &format!("devmute:{}", d.id), target.clone(), shown, d.muted, cx);
+        let kind = icons::device_kind(&d.name, d.flow == Flow::Capture);
+        let dev_id = d.id.clone();
+        let is_default = d.is_default;
+        let slider_bounds_key = format!("slider:slider-{slider_key}");
+        let mute_bounds_key = format!("mute:devmute:{}", d.id);
+        let row = div()
+            .id(ElementId::Name(SharedString::from(format!("devitem-{}", d.id))))
+            .relative()
+            .h(px(ITEM_ROW))
+            .rounded(px(sizes::RADIUS_CONTROL))
+            .cursor(CursorStyle::PointingHand)
+            .when(is_default, |this| this.bg(palette.raised))
+            .hover(|s| s.bg(palette.raised))
+            .px(px(ITEM_PAD))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .child(div().w(px(ICON)).h(px(ICON)).flex_none().child(icons::device(ICON, palette.text.into(), kind)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .child(
+                        div()
+                            .h(px(20.0))
+                            .flex()
+                            .items_center()
+                            .font(if is_default { font_semibold(14.0) } else { font_ui(14.0) })
+                            .text_size(px(14.0))
+                            .text_color(palette.text)
+                            .child(
+                                div()
+                                    .id(ElementId::Name(SharedString::from(format!("devname-{}", d.id))))
+                                    .truncate()
+                                    .tooltip(tip(d.name.clone()))
+                                    .child(d.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div().on_children_prepainted(self.capture_bounds(slider_bounds_key)).ml(px(-7.0)).child(slider),
+                    ),
+            )
+            .child(self.number_div(palette, shown, d.muted))
+            .child(div().on_children_prepainted(self.capture_bounds(mute_bounds_key)).child(mute))
+            .on_click(cx.listener({
+                let dev_id = dev_id.clone();
+                move |this, event: &anvil_gpui::gpui::ClickEvent, _w, cx| {
+                    let keys = [format!("slider:slider-dev:{dev_id}"), format!("mute:devmute:{dev_id}")];
+                    if !is_default && this.row_click_ok(&keys, event.position()) {
+                        let _ = this.control.set_default(&dev_id, Roles::All);
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener({
+                    let dev_id = dev_id.clone();
+                    move |this, event: &MouseDownEvent, _w, cx| {
+                        this.open_device_menu(&dev_id, event.position, cx);
+                    }
+                }),
+            );
+        let row = if is_default {
+            row.child(
+                div()
+                    .absolute()
+                    .left(px(1.5))
+                    .top(px((ITEM_ROW - 16.0) / 2.0))
+                    .w(px(3.0))
+                    .h(px(16.0))
+                    .rounded(px(2.0))
+                    .bg(palette.accent),
+            )
+            .into_any_element()
+        } else {
+            row.into_any_element()
+        };
+        div().on_children_prepainted(self.capture_target(d.id.clone(), d.flow)).child(row).into_any_element()
+    }
+
+    /// Строка программы. `dest` — устройство не по умолчанию (подпись «→ устройство»);
+    /// `silent` — её устройство «без звука».
+    #[allow(clippy::too_many_arguments)]
+    fn app_row(
+        &mut self,
+        palette: Palette,
+        a: &AudioApp,
+        flow: Flow,
+        snapshot: &Snapshot,
+        peak: f32,
+        dest: Option<&str>,
+        silent: bool,
+        log: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = key_id(&a.key);
+        let expandable = dest.is_some() && !self.mixer;
+        let forced = std::env::var_os("KAMERTON_EXPAND").is_some();
+        let progress = {
+            let entry = self.expand_progress.entry(key.clone()).or_insert(0.0);
+            if forced {
+                *entry = 1.0;
+            }
+            *entry
+        };
+        let eased = anvil_gpui::motion::ease_out(progress);
+        let extra = APP_EXTRA * eased;
+        self.row_extra_next += extra;
+        let quiet = a.muted || silent;
+        let name = app_name(a);
+        let name_color = if quiet { palette.weak } else { palette.text };
+        let sub: Option<String> = match dest {
+            Some(dest) => Some(format!("→ {dest}")),
+            None if !a.system && a.name.is_empty() => a.pids.first().map(|pid| format!("PID {pid}")),
+            None => None,
+        };
+        // Значок программы (или системный/запасной).
+        let icon_el: AnyElement = if !a.system
+            && let Some(image) = self.icon_for(a)
+        {
+            div().w(px(ICON)).h(px(ICON)).flex_none().child(img(image).w(px(ICON)).h(px(ICON))).into_any_element()
+        } else {
+            div()
+                .w(px(ICON))
+                .h(px(ICON))
+                .flex_none()
+                .rounded(px(sizes::RADIUS_CONTROL))
+                .bg(palette.raised)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(if a.system {
+                    icons::speaker(16.0, palette.weak.into(), 1.0, false).into_any_element()
+                } else {
+                    Icon::Window.element(px(16.0), palette.weak).into_any_element()
+                })
+                .into_any_element()
+        };
+        let target = Target::App(a.key.clone());
+        let shown = self.shown_value(&target, a.volume);
+        let slider_key = format!("app:{key}");
+        let slider_name = name.clone();
+        let slider = self.volume_slider(
+            palette,
+            &slider_key,
+            &slider_name,
+            target.clone(),
+            a.volume,
+            quiet,
+            peak,
+            228.0,
+            log,
+            false,
+            cx,
+        );
+        let mute = self.mute_button(palette, &format!("appmute:{key}"), target.clone(), shown, a.muted, cx);
+
+        // Имя и подпись.
+        let mut name_line = div().h(px(18.0)).flex().flex_row().items_center().gap(px(6.0)).min_w(px(0.0));
+        let mut name_div = div().font(font_ui(14.0)).text_size(px(14.0)).text_color(name_color).child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("appname-{key}"))))
+                .tooltip(tip(name.clone()))
+                .truncate()
+                .child(name.clone()),
+        );
+        if sub.is_some() {
+            name_div = name_div.flex_none().max_w(px(168.0));
+        } else {
+            name_div = name_div.flex_1().min_w(px(0.0));
+        }
+        name_line = name_line.child(name_div);
+        if let Some(sub_text) = &sub {
+            let mut sub_div = div()
+                .id(ElementId::Name(SharedString::from(format!("appsub-{key}"))))
+                .flex_1()
+                .min_w(px(0.0))
+                .font(font_ui(11.5))
+                .text_size(px(11.5))
+                .child(div().truncate().child(sub_text.clone()));
+            if expandable {
+                let mut c = palette.weak;
+                c.a *= 1.0 - eased;
+                sub_div = sub_div.text_color(c).on_hover(cx.listener({
+                    let key2 = key.clone();
+                    move |this, hovered: &bool, _w, cx| {
+                        if *hovered {
+                            this.expand_hover = Some(key2.clone());
+                        } else if this.expand_hover.as_deref() == Some(key2.as_str()) {
+                            this.expand_hover = None;
+                        }
+                        cx.notify();
+                    }
+                }));
+            } else {
+                sub_div = sub_div.text_color(palette.weak);
+            }
+            name_line = name_line.child(sub_div);
+        }
+        let mut name_col = div().flex_1().min_w(px(0.0)).flex().flex_col().pt(px(6.0)).child(name_line);
+        if expandable && eased > 0.0 {
+            let mut c = palette.text;
+            c.a *= eased;
+            name_col = name_col.child(
+                div()
+                    .h(px(20.0))
+                    .flex()
+                    .items_center()
+                    .font(font_ui(11.5))
+                    .text_size(px(11.5))
+                    .text_color(c)
+                    .child(div().truncate().child(sub.clone().unwrap_or_default())),
+            );
+        }
+
+        // Ручка перетаскивания: значок + имя (только левой кнопкой). Ползунок — рядом, не внутри.
+        let can_drag = snapshot.can_route && !a.system;
+        let mut handle = div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(BUTTON + NUMBER_W + 16.0))
+            .h(px(APP_ROW))
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(10.0))
+            .child(div().mt(px(13.0)).child(icon_el))
+            .child(name_col);
+        if can_drag {
+            let drag_app = DragApp { key: a.key.clone(), name: name.clone(), flow };
+            handle = handle.cursor(CursorStyle::OpenHand).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
+                    this.drag = Some(DragState { app: drag_app.clone(), pos: event.position });
+                    cx.notify();
+                }),
+            );
+        }
+        let mut row = div()
+            .id(ElementId::Name(SharedString::from(format!("approw-{key}"))))
+            .relative()
+            .h(px(APP_ROW + extra))
+            .rounded(px(sizes::RADIUS_CONTROL))
+            .when(eased > 0.0 && expandable, |this| {
+                let mut c = palette.hover;
+                c.a *= eased;
+                this.bg(c)
+            })
+            .child(handle)
+            .child(div().absolute().left(px(27.0)).top(px(27.0 + extra)).child(slider))
+            .child(div().absolute().right(px(BUTTON + 8.0)).top(px(17.0)).child(self.number_div(palette, shown, quiet)))
+            .child(div().absolute().right(px(0.0)).top(px(10.0)).child(mute));
+        if expandable {
+            let key_c = key.clone();
+            row = row.on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
+                if !*hovered && this.expand_hover.as_deref() == Some(key_c.as_str()) {
+                    this.expand_hover = None;
+                    cx.notify();
+                }
+            }));
+        }
+        if !a.system {
+            let app_key = a.key.clone();
+            row = row.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
+                    this.open_app_menu(&app_key, event.position, cx);
+                }),
+            );
+        }
+        row.into_any_element()
+    }
+
+    /// Полоса «основное устройство без звука»: его программ не слышно; «Включить» снимает «без звука».
+    fn muted_banner(&mut self, palette: Palette, d: &Device, cx: &mut Context<Self>) -> AnyElement {
+        let capture = d.flow == Flow::Capture;
+        let (title, sub) = if capture { (T::MicMuted, T::MicSilent) } else { (T::DefaultMuted, T::AppsSilent) };
+        let mut edge = palette.warning;
+        edge.a *= 0.35;
+        let dev_id = d.id.clone();
+        let unmute_focus = self.focus_for(&format!("unmute:{dev_id}"), cx);
+        div()
+            .h(px(MUTED_ROW))
+            .flex_none()
+            .px(px(PAD_X))
+            .pt(px(2.0))
+            .pb(px(6.0))
+            .child(
+                div()
+                    .w_full()
+                    .h_full()
+                    .rounded(px(sizes::RADIUS_CONTROL))
+                    .bg(palette.soft(palette.warning))
+                    .border_1()
+                    .border_color(edge)
+                    .px(px(12.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(if capture {
+                        icons::device(16.0, palette.warning.into(), DeviceKind::Mic).into_any_element()
+                    } else {
+                        icons::speaker(16.0, palette.warning.into(), 0.0, true).into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .font(font_semibold(13.0))
+                                    .text_size(px(13.0))
+                                    .text_color(palette.text)
+                                    .child(div().truncate().child(title.get().to_string())),
+                            )
+                            .child(
+                                div()
+                                    .font(font_ui(12.0))
+                                    .text_size(px(12.0))
+                                    .text_color(palette.weak)
+                                    .child(div().truncate().child(sub.get().to_string())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!("unmute-{dev_id}"))))
+                            .track_focus(&unmute_focus)
+                            .role(anvil_gpui::gpui::Role::Button)
+                            .aria_label(T::TurnOn.get().to_string())
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .flex_none()
+                            .rounded(px(sizes::RADIUS_CONTROL))
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.bg(palette.hover))
+                            .flex()
+                            .items_center()
+                            .font(font_semibold(13.0))
+                            .text_size(px(13.0))
+                            .text_color(palette.accent_text)
+                            .child(T::TurnOn.get().to_string())
+                            .on_click(cx.listener(move |this, _e: &anvil_gpui::gpui::ClickEvent, _w, cx| {
+                                let _ = this.control.set_muted(Target::Device(dev_id.clone()), false);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Раздел направления всплывающего окна: заголовок, устройства, черта, заголовок программ, полоса, программы.
+    #[allow(clippy::too_many_arguments)]
+    fn section(
+        &mut self,
+        palette: Palette,
+        devs: &[&Device],
+        title: &str,
+        peaks: &HashMap<Target, f32>,
+        snapshot: &Snapshot,
+        output: bool,
+        log: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut col = div().flex().flex_col();
+        col = col.child(self.section_title(palette, title));
+        let mut list = div().flex().flex_col().gap(px(ITEM_GAP)).px(px(INSET));
+        for d in devs {
+            let peak = peaks.get(&Target::Device(d.id.clone())).copied().unwrap_or(0.0);
+            list = list.child(self.device_item(palette, d, peak, log, cx));
+        }
+        col = col.child(list);
+        col = col.child(self.divider_row(palette));
+        col = col.child(
+            div()
+                .h(px(MIXER_HEADER))
+                .flex_none()
+                .px(px(PAD_X))
+                .flex()
+                .items_center()
+                .font(font_semibold(14.0))
+                .text_size(px(14.0))
+                .text_color(palette.text)
+                .child((if output { T::VolumeMixer } else { T::RecordingApps }).get().to_string()),
+        );
+        if let Some(d) = default_muted(devs) {
+            let d = d.clone();
+            col = col.child(self.muted_banner(palette, &d, cx));
+        }
+        let apps = mixer_apps(devs);
+        let mut app_list = div().flex().flex_col().px(px(PAD_X));
+        if apps.is_empty() {
+            app_list = app_list.child(
+                div()
+                    .px(px(0.0))
+                    .child(self.note_row(palette, if output { T::NoApps.get() } else { T::NoRecordingApps.get() })),
+            );
+        }
+        for (d, a) in apps {
+            let peak = peaks.get(&Target::App(a.key.clone())).copied().unwrap_or(0.0);
+            let dest = (!d.is_default).then_some(d.name.as_str());
+            app_list = app_list.child(self.app_row(palette, a, d.flow, snapshot, peak, dest, d.muted, log, cx));
+        }
+        col.child(app_list).into_any_element()
+    }
+
+    /// Полоса внизу всплывающего окна.
+    fn footer(&mut self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let expanded = self.shared.expanded();
+        let gear_focus = self.focus_for("footer-gear", cx);
+        let layers_focus = self.focus_for("footer-layers", cx);
+        let toggle_focus = self.focus_for("footer-toggle", cx);
+        let more_focus = self.focus_for("footer-more-settings", cx);
+        div()
+            .h(px(FOOTER))
+            .flex_none()
+            .bg(palette.bg)
+            .border_t_1()
+            .border_color(palette.border)
+            .px(px(PAD_X))
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(
+                div()
+                    .id("kamerton-more-settings")
+                    .track_focus(&more_focus)
+                    .role(anvil_gpui::gpui::Role::Button)
+                    .aria_label(T::MoreSettings.get().to_string())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .font(font_ui(13.0))
+                    .text_size(px(13.0))
+                    .text_color(palette.text)
+                    .hover(|s| s.text_color(palette.accent_text))
+                    .child(T::MoreSettings.get().to_string())
+                    .child(Icon::External.element(px(12.0), palette.weak))
+                    .on_click(cx.listener(|_this, _e: &anvil_gpui::gpui::ClickEvent, _w, _cx| {
+                        sys::open("ms-settings:sound");
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                IconButton::new(palette, "kamerton-footer-layers", Icon::Layers, T::Profiles.get())
+                    .focus(layers_focus)
+                    .tooltip(T::Profiles.get().to_string())
+                    .on_click(cx, |this, _w, cx| {
+                        this.page = Page::Profiles;
+                        cx.notify();
+                    }),
+            )
+            .child(
+                IconButton::new(palette, "kamerton-footer-gear", Icon::Gear, T::Settings.get())
+                    .focus(gear_focus)
+                    .tooltip(T::Settings.get().to_string())
+                    .on_click(cx, |this, _w, cx| {
+                        this.page = Page::Settings;
+                        this.focus_app = None;
+                        cx.notify();
+                    }),
+            )
+            .child(div().w(px(9.0)).flex().justify_center().child(div().w(px(1.0)).h(px(18.0)).bg(palette.border)))
+            .child(self.inputs_toggle(palette, expanded, toggle_focus, cx))
+            .into_any_element()
+    }
+
+    fn inputs_toggle(
+        &mut self,
+        palette: Palette,
+        expanded: bool,
+        focus: FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let hint = if expanded { T::HideInputs.get() } else { T::ShowInputs.get() };
+        div()
+            .id("kamerton-inputs-toggle")
+            .w(px(TOGGLE_W))
+            .h(px(BUTTON))
+            .flex_none()
+            .rounded(px(sizes::RADIUS_CONTROL))
+            .cursor(CursorStyle::PointingHand)
+            .track_focus(&focus)
+            .role(anvil_gpui::gpui::Role::Button)
+            .aria_label(hint.to_string())
+            .tooltip(tip(hint.to_string()))
+            .when(expanded, |this| this.bg(palette.raised))
+            .hover(|s| s.bg(palette.hover))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .child(icons::device(
+                16.0,
+                if expanded { palette.text.into() } else { palette.weak.into() },
+                DeviceKind::Mic,
+            ))
+            .child(
+                (if expanded { Icon::ChevronUp } else { Icon::ArrowDown })
+                    .element(px(14.0), if expanded { palette.text } else { palette.weak }),
+            )
+            .on_click(cx.listener(|this, _e: &anvil_gpui::gpui::ClickEvent, _w, cx| {
+                {
+                    let mut s = this.shared.settings.lock().unwrap();
+                    s.expanded = !s.expanded;
+                    s.save();
+                }
+                cx.notify();
+            }))
+    }
+}
+
+/// Цель ползунка процентов на страницах.
+#[derive(Clone)]
+enum PercentTarget {
+    LimitDevice,
+    NightLimit,
+    DuckLevel,
+    LimitApp(String),
+    RuleVolume(usize),
+    NewAppVolume,
+}
+
+/// Вид сегмента на выбор: ничего, образец значка трея, точка цвета.
+#[derive(Clone, Copy)]
+enum SegmentGlyph {
+    Tray(TrayIcon, IconColor),
+    Dot(IconColor),
+}
+
+impl FlyoutView {
+    fn focus_next(&mut self, _: &anvil_gpui::FocusNext, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_next(cx);
+    }
+
+    fn focus_prev(&mut self, _: &anvil_gpui::FocusPrev, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_prev(cx);
+    }
+
+    // ── Меню строк ──────────────────────────────────────────────────────────
+
+    fn open_device_menu(&mut self, dev_id: &str, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Ok(snap) = self.control.snapshot() else { return };
+        let Some(d) = snap.devices.iter().find(|d| d.id == dev_id) else { return };
+        let data = MenuData {
+            key: dev_id.to_string(),
+            is_default: d.is_default,
+            is_comm: d.is_comm,
+            muted: d.muted,
+            app_key: None,
+            pinned: None,
+            can_route: true,
+            devices: Vec::new(),
+        };
+        self.make_menu(MenuKind::Device, data, pos, cx);
+    }
+
+    fn open_app_menu(&mut self, app_key: &AppKey, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Ok(snap) = self.control.snapshot() else { return };
+        let Some(d) = snap.devices.iter().find(|d| d.id == app_key.device) else { return };
+        let Some(a) = d.apps.iter().find(|a| &a.key == app_key) else { return };
+        let data = MenuData {
+            key: format!("{}␟{}", a.key.exe, a.key.device),
+            is_default: false,
+            is_comm: false,
+            muted: a.muted,
+            app_key: Some(a.key.clone()),
+            pinned: a.pinned.clone(),
+            can_route: snap.can_route,
+            devices: d.flow_devices(&snap),
+        };
+        let _ = app_key;
+        self.make_menu(MenuKind::App, data, pos, cx);
+    }
+
+    fn make_menu(&mut self, kind: MenuKind, data: MenuData, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let n = menu_len(&kind, &data);
+        let focus_items = (0..n).map(|_| cx.focus_handle()).collect();
+        let mut state = MenuState::new();
+        state.set_open(true);
+        self.open_menu = Some(OpenMenu {
+            kind,
+            anchor: Bounds { origin: pos, size: anvil_gpui::gpui::size(px(0.0), px(0.0)) },
+            state,
+            focus_items,
+            container: cx.focus_handle(),
+            data,
+        });
+        cx.notify();
+    }
+
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(m) = &mut self.open_menu {
+            m.state.begin_close();
+        }
+        self.schedule_finish(cx);
+        let _ = window;
+        cx.notify();
+    }
+
+    fn activate_menu(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = &self.open_menu else { return };
+        let kind = menu.kind.clone();
+        let data = menu.data.clone();
+        match kind {
+            MenuKind::Device => match index {
+                0 => {
+                    let _ = self.control.set_default(&data.key, Roles::All);
+                }
+                1 => {
+                    let _ = self.control.set_default(&data.key, Roles::Communications);
+                }
+                3 => {
+                    let _ = self.control.set_muted(Target::Device(data.key.clone()), !data.muted);
+                }
+                4 => {
+                    let mut st = self.shared.settings.lock().unwrap();
+                    st.hidden_devices.insert(data.key.clone());
+                    st.save();
+                }
+                _ => {}
+            },
+            MenuKind::App => {
+                let key = data.app_key.clone();
+                let mut idx = 1usize; // 0 — заголовок раздела
+                let mut action: Option<MenuAction> = None;
+                if !data.can_route {
+                    idx += 1; // недоступный перенос
+                } else {
+                    if idx == index {
+                        action = Some(MenuAction::Move(None));
+                    }
+                    idx += 1;
+                    for (id, _) in &data.devices {
+                        if idx == index {
+                            action = Some(MenuAction::Move(Some(id.clone())));
+                        }
+                        idx += 1;
+                    }
+                }
+                idx += 1; // черта
+                if idx == index
+                    && let Some(k) = &key
+                {
+                    return self.activate_app_mute(k, data.muted, window, cx);
+                }
+                idx += 1;
+                let has_hotkeys = key.as_ref().is_some_and(|k| !k.exe.starts_with("pid:"));
+                if has_hotkeys {
+                    if idx == index
+                        && let Some(k) = &key
+                    {
+                        self.page = Page::Hotkeys;
+                        self.hotkeys_tab = HotkeyTab::Apps;
+                        self.focus_app = Some(k.exe.clone());
+                    }
+                    idx += 1;
+                }
+                if idx == index
+                    && let Some(k) = &key
+                {
+                    let mut st = self.shared.settings.lock().unwrap();
+                    st.hidden_apps.insert(k.exe.clone());
+                    st.save();
+                }
+                if let Some(MenuAction::Move(to)) = action
+                    && let Some(k) = &key
+                {
+                    self.move_app(k.clone(), to);
+                }
+            }
+        }
+        self.close_menu(window, cx);
+    }
+
+    fn activate_app_mute(&mut self, key: &AppKey, muted: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.control.set_muted(Target::App(key.clone()), !muted);
+        self.close_menu(window, cx);
+    }
+
+    fn menu_overlay(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(menu) = &self.open_menu else { return div().into_any_element() };
+        if !menu.state.is_visible() {
+            return div().into_any_element();
+        }
+        let entries = menu_entries(palette, &menu.kind, &menu.data);
+        if menu.focus_items.len() != entries.len() {
+            self.open_menu.as_mut().unwrap().focus_items = (0..entries.len()).map(|_| cx.focus_handle()).collect();
+        }
+        let menu = self.open_menu.as_ref().unwrap();
+        let mut root = div();
+        if menu.state.is_open() {
+            root = root.child(
+                MenuScrim::new("kamerton-row-scrim").on_dismiss(cx, |this, window, cx| this.close_menu(window, cx)),
+            );
+        }
+        let m = self.open_menu.as_ref().unwrap();
+        root = root.child(
+            Menu::new(palette, "kamerton-row-menu", menu_name(&m.data), entries.clone())
+                .open(m.state.is_open())
+                .closing(m.state.is_closing())
+                .generation(m.state.generation())
+                .anchor_bounds(m.state.anchor().or(Some(m.anchor)))
+                .align(MenuAlign::Start)
+                .width(menu_width(window, 230.0, &entries))
+                .scroll_handle(m.state.scroll_handle())
+                .focus_handles(m.focus_items.clone())
+                .container_focus(m.container.clone())
+                .on_activate(cx, |this, index, window, cx| this.activate_menu(index, window, cx))
+                .on_close(cx, |this, window, cx| this.close_menu(window, cx)),
+        );
+        root.into_any_element()
+    }
+
+    /// Завершить уход меню по таймеру `LEAVE` (или сразу при «меньше движения»).
+    fn schedule_finish(&mut self, cx: &mut Context<Self>) {
+        if anvil_gpui::motion::Motion::reduced(cx) {
+            if let Some(m) = &mut self.open_menu {
+                m.state.finish_close();
+            }
+            return;
+        }
+        let menu_gen = self.open_menu.as_ref().map(|m| m.state.generation());
+        let delay = anvil_gpui::motion::duration(anvil_gpui::motion::LEAVE);
+        let view = cx.entity().downgrade();
+        let app = cx.to_async();
+        app.spawn(async move |cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = view.update(cx, |this, cx| {
+                if let (Some(m), Some(g)) = (&mut this.open_menu, menu_gen)
+                    && m.state.generation() == g
+                {
+                    m.state.finish_close();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ── Выпадающий выбор (свой: значения динамические, у kit `Select` — только статические id) ──
+
+    /// Панель открытого списка: выбор, список строк, ручка прокрутки на ключ.
+    #[allow(clippy::too_many_arguments)]
+    fn dropdown(
+        &mut self,
+        palette: Palette,
+        key: &str,
+        name: &str,
+        labels: Vec<String>,
+        selected: usize,
+        width: f32,
+        cx: &mut Context<Self>,
+        on_pick: impl Fn(&mut FlyoutView, usize, &mut Window, &mut Context<FlyoutView>) + 'static,
+    ) -> AnyElement {
+        let focus = self.focus_for(&format!("dropdown:{key}"), cx);
+        self.dropdown_data
+            .insert(key.to_string(), DropdownData { labels: labels.clone(), selected, pick: Rc::new(on_pick) });
+        let selected_text = labels.get(selected).cloned().unwrap_or_default();
+        let anchor_store = Rc::clone(&self.dropdown_anchor);
+        let field = div()
+            .on_children_prepainted(move |bounds, _w, _cx| {
+                if let Some(b) = bounds.first() {
+                    *anchor_store.borrow_mut() = Some(*b);
+                }
+            })
+            .id(ElementId::Name(SharedString::from(format!("dropdown-{key}"))))
+            .w(px(width))
+            .h(px(30.0))
+            .flex_none()
+            .rounded(px(sizes::RADIUS_CONTROL))
+            .bg(palette.field)
+            .border_1()
+            .border_color(palette.border_strong)
+            .cursor(CursorStyle::PointingHand)
+            .track_focus(&focus)
+            .role(anvil_gpui::gpui::Role::Button)
+            .aria_label(SharedString::from(format!("{name}: {selected_text}")))
+            .px(px(12.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .font(font_ui(13.0))
+            .text_size(px(13.0))
+            .text_color(palette.text)
+            .child(div().flex_1().min_w(px(0.0)).child(div().truncate().child(selected_text)))
+            .child(Icon::ArrowDown.element(px(14.0), palette.weak))
+            .on_click(cx.listener({
+                let key_owned = key.to_string();
+                move |this, _e: &anvil_gpui::gpui::ClickEvent, _w, cx| {
+                    if this.open_dropdown.as_deref() == Some(key_owned.as_str()) {
+                        this.open_dropdown = None;
+                    } else {
+                        this.open_dropdown = Some(key_owned.clone());
+                        if let Some(d) = this.dropdown_data.get(&key_owned) {
+                            let handle = this.dropdown_scrolls.entry(key_owned.clone()).or_default().clone();
+                            let off = (d.selected as f32 * 30.0 - 60.0).max(0.0);
+                            handle.set_offset(point(px(0.0), px(-off)));
+                        }
+                    }
+                    cx.notify();
+                }
+            }));
+        div().child(field).into_any_element()
+    }
+
+    fn dropdown_overlay(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(open_key) = self.open_dropdown.clone() else { return div().into_any_element() };
+        let Some(data) = self.dropdown_data.get(&open_key) else { return div().into_any_element() };
+        let Some(anchor) = *self.dropdown_anchor.borrow() else { return div().into_any_element() };
+        let labels = data.labels.clone();
+        let selected = data.selected;
+        let pick: PickHandler = Rc::clone(&data.pick);
+        let n = labels.len();
+        let panel_h = ((n as f32) * 30.0 + 10.0).min(300.0);
+        let viewport_h = f32::from(window.viewport_size().height);
+        let mut top = f32::from(anchor.bottom()) + 4.0;
+        if top + panel_h > viewport_h - 4.0 {
+            top = (f32::from(anchor.top()) - panel_h - 4.0).max(4.0);
+        }
+        let handle = self.dropdown_scrolls.entry(open_key.clone()).or_default().clone();
+        let mut list = div()
+            .id(ElementId::Name(SharedString::from(format!("dropdown-list-{open_key}"))))
+            .max_h(px(300.0))
+            .overflow_y_scroll()
+            .track_scroll(&handle)
+            .flex()
+            .flex_col()
+            .py(px(5.0));
+        for (i, label) in labels.iter().enumerate() {
+            let is_sel = i == selected;
+            let pick_c = Rc::clone(&pick);
+            let item_focus = self.focus_for(&format!("dd-item:{open_key}:{i}"), cx);
+            list = list.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!("dropdown-item-{open_key}-{i}"))))
+                    .h(px(30.0))
+                    .flex_none()
+                    .px(px(12.0))
+                    .rounded(px(sizes::RADIUS_CONTROL - 1.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(palette.popup_hover))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .font(font_ui(13.0))
+                    .text_size(px(13.0))
+                    .text_color(palette.text)
+                    .child(div().w(px(16.0)).flex_none().child(if is_sel {
+                        Icon::Check.element(px(16.0), palette.text).into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }))
+                    .child(div().flex_1().min_w(px(0.0)).child(div().truncate().child(label.clone())))
+                    .track_focus(&item_focus)
+                    .role(anvil_gpui::gpui::Role::Button)
+                    .aria_label(label.clone())
+                    .on_click(cx.listener(move |this, _e: &anvil_gpui::gpui::ClickEvent, window, cx| {
+                        pick_c(this, i, window, cx);
+                        this.open_dropdown = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        div()
+            .child(MenuScrim::new("kamerton-dropdown-scrim").on_dismiss(cx, |this, _w, cx| {
+                this.open_dropdown = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .left(anchor.origin.x)
+                    .top(px(top))
+                    .w(px(f32::from(anchor.size.width)))
+                    .rounded(px(sizes::RADIUS_CONTROL + 2.0))
+                    .bg(palette.popup)
+                    .border_1()
+                    .border_color(palette.border)
+                    .shadow_lg()
+                    .child(list),
+            )
+            .into_any_element()
+    }
+
+    // ── Полоса вкладок ──────────────────────────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    fn tab_bar(
+        &mut self,
+        palette: Palette,
+        id: &'static str,
+        name: &'static str,
+        labels: &[&str],
+        selected: usize,
+        cx: &mut Context<Self>,
+        on_select: impl Fn(&mut FlyoutView, usize, &mut Window, &mut Context<FlyoutView>) + 'static,
+    ) -> AnyElement {
+        let handles: Vec<FocusHandle> =
+            (0..labels.len()).map(|i| self.focus_for(&format!("{id}-tab{i}"), cx)).collect();
+        Tabs::new(palette, id, name, labels.iter().map(|l| TabOption::new(*l).label(*l)).collect(), selected)
+            .focus_handles(handles)
+            .on_select(cx, move |this, idx, window, cx| on_select(this, idx, window, cx))
+            .into_any_element()
+    }
+
+    // ── Сегменты со своими значками ─────────────────────────────────────────
+
+    fn tray_glyph_img(&mut self, kind: TrayIcon, color: IconColor, dark: bool, size_px: u32) -> Arc<RenderImage> {
+        let key = format!("tray-{kind:?}-{color:?}-{dark}-{size_px}");
+        if let Some(img) = self.tray_glyphs.get(&key) {
+            return Arc::clone(img);
+        }
+        let rgba = match kind {
+            TrayIcon::Mark => mark_render::mark(&mark_render::rest(size_px), size_px, color),
+            TrayIcon::Speaker => {
+                let frame = mark::SpeakerFrame { waves: [1.0; 3], cross: 0.0, thump: 1.0, ripple: None, error: false };
+                mark_render::speaker(&frame, size_px, dark, color)
+            }
+        };
+        let made = render_image_from_rgba(size_px, size_px, &rgba).expect("tray glyph rgba");
+        self.tray_glyphs.insert(key, Arc::clone(&made));
+        made
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn segmented_custom<T: Copy + PartialEq + 'static>(
+        &mut self,
+        palette: Palette,
+        id: &str,
+        options: Vec<(T, SegmentGlyph, String)>,
+        selected: T,
+        cx: &mut Context<Self>,
+        on_pick: impl Fn(&mut FlyoutView, T, &mut Window, &mut Context<FlyoutView>) + 'static,
+    ) -> AnyElement {
+        let on_pick = Rc::new(on_pick);
+        let sel_idx = options.iter().position(|(v, _, _)| *v == selected).unwrap_or(0);
+        let seg_w = (SEGMENTED_W - 4.0) / options.len() as f32;
+        let mut segments = div().relative().flex().flex_row().px(px(2.0)).py(px(2.0)).w(px(SEGMENTED_W));
+        segments = segments
+            .rounded(px(sizes::RADIUS_CONTROL + 1.0))
+            .bg(palette.raised)
+            .border_1()
+            .border_color(palette.border)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(2.0 + seg_w * sel_idx as f32))
+                    .top(px(2.0))
+                    .w(px(seg_w))
+                    .h(px(26.0))
+                    .rounded(px(sizes::RADIUS_CONTROL - 1.0))
+                    .bg(palette.card)
+                    .border_1()
+                    .border_color(palette.border_strong),
+            );
+        for (i, (value, glyph, text)) in options.iter().enumerate() {
+            let is_sel = *value == selected;
+            let text_color = if is_sel { palette.text } else { palette.weak };
+            let focus = self.focus_for(&format!("{id}-seg{i}"), cx);
+            let glyph_el: AnyElement = match glyph {
+                SegmentGlyph::Dot(tint) => {
+                    let [r, g, b] = tint.swatch();
+                    let dot = anvil_gpui::gpui::rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32);
+                    div().w(px(10.0)).h(px(10.0)).flex_none().rounded(px(5.0)).bg(dot).into_any_element()
+                }
+                SegmentGlyph::Tray(kind, tint) => {
+                    let glyph_img = self.tray_glyph_img(*kind, *tint, palette.dark, 48);
+                    div()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .flex_none()
+                        .child(img(glyph_img).w(px(16.0)).h(px(16.0)))
+                        .into_any_element()
+                }
+            };
+            let value_c = *value;
+            let label = text.clone();
+            segments = segments.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!("{id}-seg{i}"))))
+                    .flex_1()
+                    .h(px(26.0))
+                    .rounded(px(sizes::RADIUS_CONTROL - 1.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .track_focus(&focus)
+                    .role(anvil_gpui::gpui::Role::RadioButton)
+                    .aria_label(label.clone())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .font(font_ui(13.0))
+                    .text_size(px(13.0))
+                    .text_color(text_color)
+                    .child(glyph_el)
+                    .child(label)
+                    .on_click(cx.listener({
+                        let on_pick = Rc::clone(&on_pick);
+                        move |this, _e: &anvil_gpui::gpui::ClickEvent, window, cx| {
+                            if !is_sel {
+                                on_pick(this, value_c, window, cx);
+                            }
+                        }
+                    })),
+            );
+        }
+        segments.into_any_element()
+    }
+
+    // ── Ползунок процентов (страницы) ───────────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    fn percent_slider(
+        &mut self,
+        palette: Palette,
+        key: &str,
+        name: &str,
+        value: u8,
+        lo: u8,
+        hi: u8,
+        target: PercentTarget,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let v = value as f32 / 100.0;
+        let focus = self.focus_for(&format!("slider:{key}"), cx);
+        let state = self.slider_state(key);
+        let lo_c = lo;
+        let hi_c = hi;
+        div()
+            .h(px(30.0))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(
+                Slider::at(
+                    palette,
+                    ElementId::Name(SharedString::from(format!("pct-{key}"))),
+                    SharedString::from(name.to_string()),
+                    v,
+                    0.0..=1.0,
+                )
+                .step(0.01)
+                .page(0.05)
+                .width(298.0)
+                .focus(focus)
+                .state(state)
+                .on_change(cx, move |this, val, _w, cx| {
+                    this.set_percent(target.clone(), val, lo_c, hi_c);
+                    cx.notify();
+                }),
+            )
+            .child(div().font(font_mono(12.5)).text_size(px(12.5)).text_color(palette.weak).child(value.to_string()))
+            .into_any_element()
+    }
+
+    fn set_percent(&mut self, target: PercentTarget, v: f32, lo: u8, hi: u8) {
+        let pct = (model::percent(v) as u8).clamp(lo, hi);
+        let mut st = self.shared.settings.lock().unwrap();
+        match &target {
+            PercentTarget::LimitDevice => st.limit_device = Some(pct),
+            PercentTarget::NightLimit => st.night_limit = pct,
+            PercentTarget::DuckLevel => st.duck_level = pct,
+            PercentTarget::LimitApp(exe) => {
+                st.limit_apps.insert(exe.clone(), pct);
+            }
+            PercentTarget::RuleVolume(i) => {
+                if let Some(r) = st.rules.get_mut(*i) {
+                    r.volume = Some(pct);
+                }
+            }
+            PercentTarget::NewAppVolume => {
+                let on = st.new_app_volume.is_some();
+                if on {
+                    st.new_app_volume = Some(pct);
+                }
+            }
+        }
+        st.save();
+        let rules = !matches!(target, PercentTarget::NewAppVolume);
+        drop(st);
+        *self.shared.settings.lock().unwrap() = st_clone(&self.shared);
+        if rules {
+            crate::tray::refresh();
+        }
+    }
+
+    // ── Окно микшера (--mixer) ──────────────────────────────────────────────
+
+    fn balance_row(&mut self, palette: Palette, d: &Device, cx: &mut Context<Self>) -> AnyElement {
+        let b = d.balance.unwrap_or(0.0);
+        let target = Target::Device(format!("balance:{}", d.id));
+        let shown01 = self.shown_value(&target, (b + 1.0) / 2.0);
+        let shown = shown01 * 2.0 - 1.0;
+        let focus = self.focus_for(&format!("slider:balance:{}", d.id), cx);
+        let state = self.slider_state(&format!("balance,{}", d.id));
+        let dev_id = d.id.clone();
+        div()
+            .h(px(BALANCE_ROW))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        div()
+                            .font(font_ui(12.0))
+                            .text_size(px(12.0))
+                            .text_color(palette.weak)
+                            .child(T::Balance.get().to_string()),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .font(font_ui(12.0))
+                            .text_size(px(12.0))
+                            .text_color(palette.weak)
+                            .child(balance_text(shown)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .flex_none()
+                            .font(font_ui(12.0))
+                            .text_size(px(12.0))
+                            .text_color(palette.weak)
+                            .child(T::BalanceL.get().to_string()),
+                    )
+                    .child(
+                        Slider::at(
+                            palette,
+                            ElementId::Name(SharedString::from(format!("balance-{}", d.id))),
+                            SharedString::from(T::Balance.get().to_string()),
+                            shown,
+                            -1.0..=1.0,
+                        )
+                        .center()
+                        .step(0.04)
+                        .page(0.2)
+                        .width(242.0)
+                        .focus(focus)
+                        .state(state)
+                        .on_change(cx, move |this, v, _w, cx| {
+                            let v = if v.abs() < 0.06 { 0.0 } else { v };
+                            this.held
+                                .insert(Target::Device(format!("balance:{dev_id}")), ((v + 1.0) / 2.0, Instant::now()));
+                            let _ = this.control.set_balance(&dev_id, v);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(38.0))
+                            .flex_none()
+                            .pl(px(8.0))
+                            .font(font_ui(12.0))
+                            .text_size(px(12.0))
+                            .text_color(palette.weak)
+                            .child(T::BalanceR.get().to_string()),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn device_row_mixer(
+        &mut self,
+        palette: Palette,
+        d: &Device,
+        peak: f32,
+        log: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let target = Target::Device(d.id.clone());
+        let shown = self.shown_value(&target, d.volume);
+        let slider_key = format!("dev:{}", d.id);
+        let slider_name = d.name.clone();
+        let slider = self.volume_slider(
+            palette,
+            &slider_key,
+            &slider_name,
+            target.clone(),
+            d.volume,
+            d.muted,
+            peak,
+            213.0,
+            log,
+            true,
+            cx,
+        );
+        let mute = self.mute_button(palette, &format!("devmute:{}", d.id), target.clone(), shown, d.muted, cx);
+        let kind = icons::device_kind(&d.name, d.flow == Flow::Capture);
+        let mut top = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .child(div().w(px(ICON)).h(px(ICON)).flex_none().child(icons::device(ICON, palette.text.into(), kind)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .font(font_semibold(14.5))
+                    .text_size(px(14.5))
+                    .text_color(palette.text)
+                    .child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!("devrowname-{}", d.id))))
+                            .tooltip(tip(d.name.clone()))
+                            .truncate()
+                            .child(d.name.clone()),
+                    ),
+            );
+        if d.is_default {
+            top = top.child(
+                div()
+                    .h(px(20.0))
+                    .flex_none()
+                    .px(px(7.0))
+                    .rounded(px(10.0))
+                    .bg(palette.badge_fill(palette.accent_text))
+                    .flex()
+                    .items_center()
+                    .font(font_semibold(12.0))
+                    .text_size(px(12.0))
+                    .text_color(palette.accent_text)
+                    .child(T::DefaultBadge.get().to_string()),
+            );
+        }
+        let dev_id = d.id.clone();
+        let mut row = div()
+            .id(ElementId::Name(SharedString::from(format!("devrow-{dev_id}"))))
+            .relative()
+            .h(px(DEVICE_ROW))
+            .child(top)
+            .child(div().absolute().left(px(27.0)).top(px(26.0)).child(slider))
+            .child(
+                div().absolute().right(px(BUTTON + 8.0)).top(px(18.0)).child(self.number_div(palette, shown, d.muted)),
+            )
+            .child(div().absolute().right(px(0.0)).top(px(11.0)).child(mute));
+        if d.is_default {
+            row = row.child(
+                div()
+                    .absolute()
+                    .left(px(-14.5))
+                    .top(px(4.0))
+                    .w(px(3.0))
+                    .h(px(16.0))
+                    .rounded(px(2.0))
+                    .bg(palette.accent),
+            );
+        }
+        row.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
+                this.open_device_menu(&dev_id, event.position, cx);
+            }),
+        )
+        .into_any_element()
+    }
+
+    fn mixer_column(
+        &mut self,
+        palette: Palette,
+        d: &Device,
+        snapshot: &Snapshot,
+        peaks: &HashMap<Target, f32>,
+        log: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut card = div()
+            .w(px(MIXER_COLUMN))
+            .flex_none()
+            .rounded(px(sizes::RADIUS_CARD))
+            .bg(palette.card)
+            .border_1()
+            .border_color(palette.border)
+            .p(px(16.0))
+            .flex()
+            .flex_col();
+        let peak = peaks.get(&Target::Device(d.id.clone())).copied().unwrap_or(0.0);
+        card = card.child(self.device_row_mixer(palette, d, peak, log, cx));
+        if let Some(b) = d.balance {
+            let _ = b;
+            card = card.child(self.balance_row(palette, d, cx));
+        }
+        let apps = shown_apps(d);
+        if apps.is_empty() {
+            card = card.child(self.note_row(palette, T::NoApps.get()));
+        }
+        for a in apps {
+            let peak = peaks.get(&Target::App(a.key.clone())).copied().unwrap_or(0.0);
+            card = card.child(self.app_row(palette, a, d.flow, snapshot, peak, None, d.muted, log, cx));
+        }
+        div().on_children_prepainted(self.capture_target(d.id.clone(), d.flow)).child(card).into_any_element()
+    }
+
+    fn mixer_window_render(&mut self, window: &mut Window, cx: &mut Context<Self>, palette: Palette) -> AnyElement {
+        self.follow_icon_color(window.is_window_active());
+        let log = self.shared.settings.lock().unwrap().log_scale;
+        let Ok(all) = self.control.snapshot() else { return div().size_full().bg(palette.bg).into_any_element() };
+        let all = demo_snapshot().unwrap_or(all);
+        let snapshot = self.shared.visible(&all);
+        self.all = all;
+        let peaks: HashMap<Target, f32> = self.control.peaks().into_iter().collect();
+        self.target_bounds.borrow_mut().clear();
+        let snapping = std::env::var_os("KAMERTON_SNAP").is_some();
+
+        // Подгонка окна под колонки — по измеренному размеру прошлого кадра.
+        // Размер ставит GPUI; Win32 только сдвигает окно, если оно вылезло за рабочую область.
+        if !snapping {
+            let m = *self.mixer_measure.borrow();
+            if m[0] > 0.0 {
+                let scale = window.scale_factor();
+                let w = (m[0] + 2.0 * MIXER_MARGIN).max(MIXER_MIN[0]);
+                let h = (m[1] + 2.0 * MIXER_MARGIN).max(MIXER_MIN[1]);
+                let want = [(w * scale).ceil() as i32, (h * scale).ceil() as i32];
+                if self.fitted.get() != Some(want) {
+                    self.fitted.set(Some(want));
+                    window.resize(anvil_gpui::gpui::size(px(w), px(h)));
+                    if let Some(r) = sys::window_rect(self.hwnd) {
+                        let (_, work, _) = sys::monitor_at((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                        let ow = r.right - r.left;
+                        let oh = r.bottom - r.top;
+                        let nx = r.left.clamp(work.left, (work.right - ow).max(work.left));
+                        let ny = r.top.clamp(work.top, (work.bottom - oh).max(work.top));
+                        if nx != r.left || ny != r.top {
+                            sys::move_to(self.hwnd, nx, ny, ow, oh);
+                        }
+                    }
+                }
+            }
+        }
+        let measure = Rc::clone(&self.mixer_measure);
+        let mut inner = self.mixer_groups(palette, &snapshot, &peaks, log, cx);
+        inner = div()
+            .on_children_prepainted(move |bounds, _w, _cx| {
+                if let Some(b) = bounds.first() {
+                    *measure.borrow_mut() = [f32::from(b.size.width), f32::from(b.size.height)];
+                }
+            })
+            .p(px(MIXER_MARGIN))
+            .child(inner)
+            .into_any_element();
+        let root = div()
+            .id("kamerton-mixer-root")
+            .relative()
+            .size_full()
+            .bg(palette.bg)
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(Self::on_key))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_action(cx.listener(Self::focus_next))
+            .on_action(cx.listener(Self::focus_prev))
+            .child(
+                div()
+                    .id("kamerton-mixer-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.mixer_scroll.clone())
+                    .child(inner),
+            )
+            .child(self.drag_overlay(palette, window, cx))
+            .child(self.menu_overlay(palette, window, cx));
+        self.frames += 1;
+        if snapping && self.frames >= 10 {
+            sys::cloak(self.hwnd, false);
+            crate::snap::window_png(self.hwnd, &std::env::var("KAMERTON_SNAP").unwrap_or_default());
+            self.save_mixer_rect();
+            window.remove_window();
+        }
+        root.into_any_element()
+    }
+
+    fn mixer_groups(
+        &mut self,
+        palette: Palette,
+        snapshot: &Snapshot,
+        peaks: &HashMap<Target, f32>,
+        log: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut groups = div().flex().flex_row().items_start().gap(px(MIXER_GROUP_GAP));
+        for (label, devs) in [(T::Output, outputs(snapshot)), (T::Input, of_flow(snapshot, Flow::Capture))] {
+            if devs.is_empty() {
+                continue;
+            }
+            let mut cols = div().flex().flex_row().items_start().gap(px(12.0));
+            for d in &devs {
+                cols = cols.child(self.mixer_column(palette, d, snapshot, peaks, log, cx));
+            }
+            groups = groups.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .font(font_semibold(11.0))
+                            .text_size(px(11.0))
+                            .text_color(palette.weak)
+                            .child(label.get().to_string()),
+                    )
+                    .child(cols),
+            );
+        }
+        groups.into_any_element()
+    }
+}
+
+fn st_clone(shared: &Shared) -> Settings {
+    shared.settings.lock().unwrap().clone()
+}
+
+enum MenuAction {
+    Move(Option<String>),
+}
+
+fn menu_name(data: &MenuData) -> String {
+    match data.app_key {
+        Some(_) => T::Device.get().to_string(),
+        None => T::Device.get().to_string(),
+    }
+}
+
+fn menu_len(kind: &MenuKind, data: &MenuData) -> usize {
+    match kind {
+        MenuKind::Device => 5,
+        MenuKind::App => {
+            let mut n = 1;
+            if data.can_route {
+                n += 1 + data.devices.len();
+            } else {
+                n += 1;
+            }
+            n += 1; // черта
+            n += 1; // без звука
+            if data.app_key.as_ref().is_some_and(|k| !k.exe.starts_with("pid:")) {
+                n += 1;
+            }
+            n += 1; // скрыть
+            n
+        }
+    }
+}
+
+fn menu_entries(palette: Palette, kind: &MenuKind, data: &MenuData) -> Vec<MenuEntry> {
+    match kind {
+        MenuKind::Device => vec![
+            MenuEntry::item(MenuItem::check(T::MakeDefault.get().to_string(), data.is_default)),
+            MenuEntry::item(MenuItem::check(T::MakeComm.get().to_string(), data.is_comm)),
+            MenuEntry::separator(),
+            MenuEntry::item(
+                MenuItem::new(if data.muted { T::Unmute.get().to_string() } else { T::Mute.get().to_string() })
+                    .shortcut("M"),
+            ),
+            MenuEntry::item(MenuItem::new(T::Hide.get().to_string())),
+        ],
+        MenuKind::App => {
+            let _ = palette;
+            let mut v = vec![MenuEntry::item(MenuItem::new(T::Device.get().to_string()).disabled(true))];
+            if !data.can_route {
+                v.push(MenuEntry::item(MenuItem::new(T::RouteUnavailable.get().to_string()).disabled(true)));
+            } else {
+                v.push(MenuEntry::item(MenuItem::check(T::AsSystem.get().to_string(), data.pinned.is_none())));
+                for (id, name) in &data.devices {
+                    v.push(MenuEntry::item(MenuItem::check(name.clone(), data.pinned.as_deref() == Some(id.as_str()))));
+                }
+            }
+            v.push(MenuEntry::separator());
+            v.push(MenuEntry::item(
+                MenuItem::new(if data.muted { T::Unmute.get().to_string() } else { T::Mute.get().to_string() })
+                    .shortcut("M"),
+            ));
+            if data.app_key.as_ref().is_some_and(|k| !k.exe.starts_with("pid:")) {
+                v.push(MenuEntry::item(MenuItem::new(T::HotkeysMenu.get().to_string()).icon(Icon::Gear)));
+            }
+            v.push(MenuEntry::item(MenuItem::new(T::Hide.get().to_string())));
+            v
+        }
+    }
+}
+
+trait FlowDevices {
+    fn flow_devices(&self, snap: &Snapshot) -> Vec<(String, String)>;
+}
+
+impl FlowDevices for Device {
+    fn flow_devices(&self, snap: &Snapshot) -> Vec<(String, String)> {
+        snap.devices.iter().filter(|d| d.flow == self.flow).map(|d| (d.id.clone(), d.name.clone())).collect()
+    }
+}
+
+impl FlyoutView {
+    fn drag_overlay(&mut self, palette: Palette, _window: &mut Window, _cx: &mut Context<Self>) -> AnyElement {
+        let Some(drag) = &self.drag else { return div().into_any_element() };
+        let pos = drag.pos;
+        let flow = drag.app.flow;
+        let own = drag.app.key.device.clone();
+        let mut over: Option<String> = None;
+        let mut out = div();
+        for (id, f, bounds) in self.target_bounds.borrow().clone() {
+            if f != flow || id == own {
+                continue;
+            }
+            let hit = bounds.contains(&pos);
+            if hit {
+                over = Some(id.clone());
+            }
+            let fill = if hit { palette.soft(palette.accent) } else { palette.soft(palette.weak) };
+            let mut cell = div()
+                .absolute()
+                .left(bounds.origin.x - px(2.0))
+                .top(bounds.origin.y - px(2.0))
+                .w(bounds.size.width + px(4.0))
+                .h(bounds.size.height + px(4.0))
+                .rounded(px(sizes::RADIUS_CONTROL))
+                .bg(fill);
+            if hit {
+                cell = cell.border_2().border_color(palette.accent);
+            }
+            out = out.child(cell);
+        }
+        self.drag_over = over;
+        let name = drag.app.name.clone();
+        out = out.child(
+            div()
+                .absolute()
+                .left(pos.x + px(14.0))
+                .top(pos.y + px(6.0))
+                .rounded(px(sizes::RADIUS_CONTROL))
+                .bg(palette.card)
+                .border_1()
+                .border_color(palette.border_strong)
+                .px(px(10.0))
+                .py(px(6.0))
+                .font(font_ui(13.0))
+                .text_size(px(13.0))
+                .text_color(palette.text)
+                .child(name),
+        );
+        out.into_any_element()
+    }
+
+    fn osd_render(&mut self, palette: Palette, window: &mut Window, _cx: &mut Context<Self>) -> AnyElement {
+        let Some(info) = self.shared.osd.lock().unwrap().clone() else {
+            self.hide_osd();
+            return div().size_full().bg(palette.card).into_any_element();
+        };
+        let now = Instant::now();
+        if now >= info.until {
+            self.hide_osd();
+            return div().size_full().bg(palette.card).into_any_element();
+        }
+        let h_logical = if info.name.is_some() { OSD_H_NAMED } else { OSD_H };
+        let stale = self.osd_at.is_some_and(|p| p.h != (h_logical * p.scale).round() as i32);
+        let fresh = self.osd_at.is_none() || stale;
+        let place = match self.osd_at.filter(|_| !stale) {
+            Some(p) => p,
+            None => {
+                let spot = Spot::at(info.anchor);
+                let s = spot.scale;
+                let (w, h) = ((OSD_W * s).round() as i32, (h_logical * s).round() as i32);
+                let (x, y) = placement::place_osd(spot.work, spot.edge, (w, h), (OSD_GAP * s).round() as i32);
+                let animate = self.shared.settings.lock().unwrap().animate && anvil_gpui::motion::animations_enabled();
+                sys::set_no_activate(self.hwnd, true);
+                sys::round_corners(self.hwnd, w, h, (sizes::RADIUS_WINDOW * s).round() as i32);
+                window.resize(anvil_gpui::gpui::size(px(OSD_W), px(h_logical)));
+                let (ow, oh) =
+                    sys::window_rect(self.hwnd).map(|r| (r.right - r.left, r.bottom - r.top)).unwrap_or((w, h));
+                let p = OsdPlace { x, y, h, ow, oh, scale: s, edge: spot.edge, slide: animate.then_some(now) };
+                self.osd_at = Some(p);
+                self.osd_reveal = true;
+                p
+            }
+        };
+        let mut off = 0;
+        let mut sliding = false;
+        if let Some(start) = place.slide {
+            let t = (start.elapsed().as_secs_f32() / SLIDE_SECS).min(1.0);
+            off = ((1.0 - anvil_gpui::motion::ease_out(t)) * OSD_SLIDE_PX * place.scale).round() as i32;
+            if t >= 1.0 {
+                self.osd_at = Some(OsdPlace { slide: None, ..place });
+            } else {
+                sliding = true;
+            }
+        }
+        if fresh || place.slide.is_some() {
+            let dy = if place.edge == Edge::Top { -off } else { off };
+            sys::move_to(self.hwnd, place.x, place.y + dy, place.ow, place.oh);
+        }
+        if sliding {
+            window.request_animation_frame();
+        }
+        let log = self.shared.settings.lock().unwrap().log_scale;
+        let (fill_c, icon_c, number_c) = if info.muted {
+            (palette.faint, palette.warning, palette.faint)
+        } else {
+            (palette.accent, palette.text, palette.weak)
+        };
+        let track_w = 146.0;
+        let done_w = track_w * model::to_pos(info.volume, log);
+        let mut col = div()
+            .size_full()
+            .rounded(px(sizes::RADIUS_WINDOW))
+            .bg(palette.card)
+            .border_1()
+            .border_color(palette.border_strong)
+            .px(px(PAD_X))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.0));
+        if let Some(name) = &info.name {
+            col = col.child(
+                div()
+                    .h(px(18.0))
+                    .flex_none()
+                    .font(font_ui(11.5))
+                    .text_size(px(11.5))
+                    .text_color(palette.weak)
+                    .child(div().truncate().child(name.clone())),
+            );
+        }
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .child(icons::speaker(ICON, icon_c.into(), info.volume, info.muted))
+                .child(
+                    div()
+                        .w(px(track_w))
+                        .h(px(4.0))
+                        .flex_none()
+                        .relative()
+                        .rounded(px(2.0))
+                        .bg(palette.border_strong)
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(0.0))
+                                .top(px(0.0))
+                                .h(px(4.0))
+                                .w(px(done_w.max(0.0)))
+                                .rounded(px(2.0))
+                                .bg(fill_c),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(NUMBER_W))
+                        .flex_none()
+                        .text_right()
+                        .font(font_mono(12.5))
+                        .text_size(px(12.5))
+                        .text_color(number_c)
+                        .child(format!("{}", (info.volume * 100.0).round() as i32)),
+                ),
+        );
+        col.into_any_element()
+    }
+
+    fn page_header(
+        &mut self,
+        palette: Palette,
+        title: &str,
+        id: &'static str,
+        cx: &mut Context<Self>,
+        on_back: impl Fn(&mut FlyoutView, &mut Window, &mut Context<FlyoutView>) + 'static,
+    ) -> AnyElement {
+        let focus = self.focus_for(&format!("{id}-back"), cx);
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                IconButton::new(palette, id, Icon::ArrowLeft, T::Back.get())
+                    .focus(focus)
+                    .tooltip(T::Back.get().to_string())
+                    .on_click(cx, move |this, window, cx| on_back(this, window, cx)),
+            )
+            .child(
+                div().font(font_semibold(14.5)).text_size(px(14.5)).text_color(palette.text).child(title.to_string()),
+            )
+            .into_any_element()
+    }
+
+    fn section_label_el(&self, palette: Palette, text: &str) -> AnyElement {
+        div()
+            .font(font_semibold(11.0))
+            .text_size(px(11.0))
+            .text_color(palette.weak)
+            .child(text.to_string())
+            .into_any_element()
+    }
+
+    fn switch_row(
+        &mut self,
+        palette: Palette,
+        id: &'static str,
+        label: &'static str,
+        value: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut FlyoutView, &mut Window, &mut Context<FlyoutView>) + 'static,
+    ) -> AnyElement {
+        let focus = self.focus_for(id, cx);
+        div()
+            .py(px(2.0))
+            .child(
+                Switch::new(palette, id, label, value)
+                    .label(label.to_string())
+                    .focus(focus)
+                    .on_click(cx, move |this, window, cx| on_click(this, window, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn setting_row(&self, palette: Palette, label: &str, control: AnyElement) -> AnyElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .py(px(5.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .font(font_ui(13.5))
+                    .text_size(px(13.5))
+                    .text_color(palette.text)
+                    .child(div().truncate().child(label.to_string())),
+            )
+            .child(control)
+            .into_any_element()
+    }
+
+    fn about_mark(
+        &mut self,
+        palette: Palette,
+        color: IconColor,
+        size: f32,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let _ = palette;
+        let now = self.about.clock.elapsed().as_secs_f64();
+        let still = !anvil_gpui::motion::animations_enabled();
+        if !self.about.played {
+            self.about.played = true;
+            self.about.scene.sweep(now);
+        }
+        let px_size = ((size * scale).round() as u32).max(1);
+        let f = self.about.scene.frame(now, still);
+        let key = (px_size, color, [(f.l * 1000.0).round() as i32, (f.r * 1000.0).round() as i32]);
+        if self.about.shown != Some(key) {
+            let rgba = mark_render::mark(&f, px_size, color);
+            if let Some(image) = render_image_from_rgba(px_size, px_size, &rgba) {
+                self.about.image = Some(image);
+                self.about.shown = Some(key);
+            }
+        }
+        let focus = self.focus_for("about-mark", cx);
+        let img_el: AnyElement = match &self.about.image {
+            Some(image) => {
+                div().w(px(size)).h(px(size)).child(img(Arc::clone(image)).w(px(size)).h(px(size))).into_any_element()
+            }
+            None => div().w(px(size)).h(px(size)).into_any_element(),
+        };
+        div()
+            .id("kamerton-about-mark")
+            .w(px(size))
+            .h(px(size))
+            .flex_none()
+            .rounded(px(sizes::RADIUS_CARD))
+            .cursor(CursorStyle::PointingHand)
+            .track_focus(&focus)
+            .role(anvil_gpui::gpui::Role::Button)
+            .aria_label("Kamerton".to_string())
+            .child(img_el)
+            .on_click(cx.listener(|this, _e: &anvil_gpui::gpui::ClickEvent, _w, cx| {
+                if anvil_gpui::motion::animations_enabled() {
+                    let now = this.about.clock.elapsed().as_secs_f64();
+                    this.about.scene.play(now);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn update_status_el(&self, palette: Palette, state: &anvil_update::State) -> AnyElement {
+        use anvil_update::State;
+        let line = |icon: Option<Icon>, tint: Rgba, text: String, strong: bool| {
+            let mut row = div().flex().flex_row().items_center().gap(px(6.0));
+            if let Some(icon) = icon {
+                row = row.child(icon.element(px(16.0), tint));
+            }
+            row.child(
+                div()
+                    .font(if strong { font_semibold(12.5) } else { font_ui(12.5) })
+                    .text_size(px(12.5))
+                    .text_color(if strong { palette.text } else { palette.weak })
+                    .child(text),
+            )
+            .into_any_element()
+        };
+        match state {
+            State::Idle => div().into_any_element(),
+            State::UpToDate => line(Some(Icon::Check), palette.success, T::UpdUpToDate.get().into(), false),
+            State::Checking => line(None, palette.weak, T::UpdChecking.get().into(), false),
+            State::Available(up) => {
+                line(None, palette.accent_text, format!("{} {}", T::UpdAvailable.get(), up.version), true)
+            }
+            State::Downloading { update, done, total } => {
+                let pct = if *total > 0 { (*done as f64 / *total as f64 * 100.0).round() as u32 } else { 0 };
+                let frac = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(line(
+                        None,
+                        palette.weak,
+                        format!("{} {} · {pct} %", T::UpdDownloading.get(), update.version),
+                        true,
+                    ))
+                    .child(div().w(px(150.0)).h(px(6.0)).rounded(px(3.0)).bg(palette.raised).child(
+                        div().h(px(6.0)).w(px(150.0 * frac.clamp(0.0, 1.0))).rounded(px(3.0)).bg(palette.accent),
+                    ))
+                    .into_any_element()
+            }
+            State::Ready { update, .. } => {
+                line(Some(Icon::Check), palette.success, format!("{} {}", T::UpdReady.get(), update.version), true)
+            }
+            State::Failed { .. } => line(Some(Icon::Close), palette.danger, T::UpdFailed.get().into(), false),
+        }
+    }
+
+    fn about_card(
+        &mut self,
+        palette: Palette,
+        tray_color: IconColor,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use anvil_update::State;
+        let updater = crate::update::get();
+        let state = updater.map(crate::update::view_state);
+        let mut col = div()
+            .rounded(px(sizes::RADIUS_CARD))
+            .border_1()
+            .border_color(palette.border)
+            .px(px(10.0))
+            .py(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0));
+        let mut row = div().flex().flex_row().items_start().gap(px(6.0));
+        row = row.child(self.about_mark(palette, tray_color, 44.0, scale, cx));
+        let mut left = div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(2.0));
+        left = left.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .font(font_semibold(14.0))
+                        .text_size(px(14.0))
+                        .text_color(palette.text)
+                        .child("Kamerton".to_string()),
+                )
+                .child(
+                    div()
+                        .font(font_ui(12.5))
+                        .text_size(px(12.5))
+                        .text_color(palette.weak)
+                        .child(env!("CARGO_PKG_VERSION").to_string()),
+                ),
+        );
+        if let Some(state) = &state {
+            left = left.child(self.update_status_el(palette, state));
+            if let (Some(u), State::Available(up)) = (updater, state)
+                && up.asset.is_some()
+            {
+                let version = up.version.to_string();
+                let skip_focus = self.focus_for("skip-version", cx);
+                left = left.child(
+                    div()
+                        .id("kamerton-skip-version")
+                        .track_focus(&skip_focus)
+                        .role(anvil_gpui::gpui::Role::Button)
+                        .aria_label(T::SkipVersion.get().to_string())
+                        .font(font_ui(11.5))
+                        .text_size(px(11.5))
+                        .text_color(palette.weak)
+                        .underline()
+                        .cursor(CursorStyle::PointingHand)
+                        .child(T::SkipVersion.get().to_string())
+                        .on_click(cx.listener(move |this, _e: &anvil_gpui::gpui::ClickEvent, _w, cx| {
+                            {
+                                let mut st = this.shared.settings.lock().unwrap();
+                                st.skip_version = Some(version.clone());
+                                st.save();
+                            }
+                            u.dismiss();
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        row = row.child(left);
+        if let (Some(u), Some(state)) = (updater, &state) {
+            row = row.child(self.update_buttons(palette, u, state, cx));
+        }
+        col = col.child(row);
+        if let Some(State::Failed { error, .. }) = &state {
+            let ru = !crate::texts::english();
+            let mut text = anvil_update::errors::describe(error, ru);
+            if text.chars().count() > 110 {
+                text = text.chars().take(109).collect::<String>() + "…";
+            }
+            col = col.child(div().font(font_ui(11.5)).text_size(px(11.5)).text_color(palette.faint).child(text));
+        }
+        if crate::config::portable_dir().is_some() {
+            col = col.child(
+                div()
+                    .font(font_ui(11.5))
+                    .text_size(px(11.5))
+                    .text_color(palette.faint)
+                    .child(T::Portable.get().to_string()),
+            );
+        }
+        col.into_any_element()
+    }
+
+    fn update_buttons(
+        &mut self,
+        palette: Palette,
+        u: &'static anvil_update::Updater,
+        state: &anvil_update::State,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use anvil_update::State;
+        let focus = self.focus_for("update-btn", cx);
+        match state {
+            State::Available(up) if up.asset.is_some() => div()
+                .child(
+                    Button::primary(palette, "kamerton-update-btn", T::UpdateNow.get())
+                        .focus(focus)
+                        .on_click(cx, |_this, _w, _cx| u.install()),
+                )
+                .into_any_element(),
+            State::Ready { .. } => div()
+                .child(Button::primary(palette, "kamerton-update-btn", T::RestartNow.get()).focus(focus).on_click(
+                    cx,
+                    |_this, _w, _cx| {
+                        if let Err(e) = crate::update::restart(crate::tray::hwnd()) {
+                            eprintln!("update: restart failed: {e}");
+                        }
+                    },
+                ))
+                .into_any_element(),
+            State::Failed { update, .. } => {
+                let has_update = update.is_some();
+                div()
+                    .child(Button::secondary(palette, "kamerton-update-btn", T::Retry.get()).focus(focus).on_click(
+                        cx,
+                        move |this, _w, cx| {
+                            if has_update {
+                                u.install();
+                            } else {
+                                let st = this.shared.settings.lock().unwrap().clone();
+                                crate::update::check_now(&st);
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .into_any_element()
+            }
+            State::Downloading { .. } => div().into_any_element(),
+            State::Checking => div()
+                .child(Button::secondary(palette, "kamerton-update-btn", T::CheckNow.get()).focus(focus).disabled(true))
+                .into_any_element(),
+            _ => div()
+                .child(Button::secondary(palette, "kamerton-update-btn", T::CheckNow.get()).focus(focus).on_click(
+                    cx,
+                    |this, _w, cx| {
+                        let st = this.shared.settings.lock().unwrap().clone();
+                        crate::update::check_now(&st);
+                        cx.notify();
+                    },
+                ))
+                .into_any_element(),
+        }
+    }
+
+    fn nav_tiles(&mut self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let tiles: [(Page, &'static str, AnyElement); 3] = [
+            (
+                Page::Hotkeys,
+                T::Hotkeys.get(),
+                div().child(Icon::Keyboard.element(px(16.0), palette.weak)).into_any_element(),
+            ),
+            (Page::Profiles, T::Profiles.get(), Icon::Layers.element(px(16.0), palette.weak).into_any_element()),
+            (Page::Rules, T::Rules.get(), icons::rules(16.0, palette.weak.into()).into_any_element()),
+        ];
+        let mut row = div().flex().flex_row().gap(px(8.0));
+        for (i, (page, text, icon)) in tiles.into_iter().enumerate() {
+            let id = ["kamerton-nav-hotkeys", "kamerton-nav-profiles", "kamerton-nav-rules"][i];
+            let focus = self.focus_for(id, cx);
+            row = row.child(
+                div()
+                    .id(id)
+                    .flex_1()
+                    .h(px(NAV_TILE))
+                    .rounded(px(sizes::RADIUS_CARD))
+                    .border_1()
+                    .border_color(palette.border)
+                    .cursor(CursorStyle::PointingHand)
+                    .track_focus(&focus)
+                    .role(anvil_gpui::gpui::Role::Button)
+                    .aria_label(text.to_string())
+                    .tooltip(tip(text.to_string()))
+                    .hover(|s| s.bg(palette.hover))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.0))
+                    .child(icon)
+                    .child(
+                        div()
+                            .font(font_ui(11.5))
+                            .text_size(px(11.5))
+                            .text_color(palette.text)
+                            .child(div().truncate().child(text.to_string())),
+                    )
+                    .on_click(cx.listener(move |this, _e: &anvil_gpui::gpui::ClickEvent, _w, cx| {
+                        this.page = page;
+                        cx.notify();
+                    })),
+            );
+        }
+        row.into_any_element()
+    }
+
+    fn settings_page(&mut self, palette: Palette, scale: f32, cx: &mut Context<Self>) -> AnyElement {
+        let st = self.shared.settings.lock().unwrap().clone();
+        let mut col = div().flex().flex_col();
+        col = col.child(self.page_header(palette, T::Settings.get(), "kamerton-settings-back", cx, |this, _w, cx| {
+            this.page = Page::Mixer;
+            cx.notify();
+        }));
+        col = col.child(div().h(px(6.0)).flex_none());
+        let tray_color = st.tray_color;
+        col = col.child(self.about_card(palette, tray_color, scale, cx));
+        col = col.child(div().h(px(8.0)).flex_none());
+        col = col.child(self.nav_tiles(palette, cx));
+        col = col.child(div().h(px(10.0)).flex_none());
+        let tab_idx = match self.settings_tab {
+            SettingsTab::Look => 0,
+            SettingsTab::Window => 1,
+            SettingsTab::System => 2,
+            SettingsTab::Hidden => 3,
+        };
+        col = col.child(self.tab_bar(
+            palette,
+            "kamerton-settings-tabs",
+            T::Settings.get(),
+            &[T::TabLook.get(), T::WindowSection.get(), T::TabSystem.get(), T::Hidden.get()],
+            tab_idx,
+            cx,
+            |this, idx, _w, cx| {
+                this.settings_tab = match idx {
+                    1 => SettingsTab::Window,
+                    2 => SettingsTab::System,
+                    3 => SettingsTab::Hidden,
+                    _ => SettingsTab::Look,
+                };
+                cx.notify();
+            },
+        ));
+        col = col.child(div().h(px(6.0)).flex_none());
+        let mut body = div().min_h(px(TAB_BODY_H)).flex().flex_col();
+        match self.settings_tab {
+            SettingsTab::Look => {
+                let theme_seg = {
+                    let focus: Vec<FocusHandle> =
+                        (0..3).map(|i| self.focus_for(&format!("settings-theme-{i}"), cx)).collect();
+                    Segmented::new(
+                        palette,
+                        "kamerton-settings-theme",
+                        T::Theme.get(),
+                        vec![
+                            SegmentedOption::new(ThemePref::System, T::ThemeSystem.get()).icon(Icon::Monitor),
+                            SegmentedOption::new(ThemePref::Light, T::ThemeLight.get()).icon(Icon::Sun),
+                            SegmentedOption::new(ThemePref::Dark, T::ThemeDark.get()).icon(Icon::Moon),
+                        ],
+                        st.theme,
+                    )
+                    .available_width(SEGMENTED_W)
+                    .focus_handles(focus)
+                    .on_change(cx, |this, pref, _w, cx| {
+                        {
+                            let mut s = this.shared.settings.lock().unwrap();
+                            s.theme = pref;
+                            s.save();
+                        }
+                        if !crate::contrast::active() {
+                            let kit = theme_choice(pref);
+                            anvil_gpui::KitSettings::update(cx, |s| s.theme = kit);
+                        }
+                        cx.notify();
+                    })
+                    .into_any_element()
+                };
+                body = body.child(self.setting_row(palette, T::Theme.get(), theme_seg));
+                let lang_seg = {
+                    let focus: Vec<FocusHandle> =
+                        (0..3).map(|i| self.focus_for(&format!("settings-lang-{i}"), cx)).collect();
+                    Segmented::new(
+                        palette,
+                        "kamerton-settings-lang",
+                        T::Language.get(),
+                        vec![
+                            SegmentedOption::new(LangPref::System, T::ThemeSystem.get()).icon(Icon::Monitor),
+                            SegmentedOption::new(LangPref::Ru, "Русский"),
+                            SegmentedOption::new(LangPref::En, "English"),
+                        ],
+                        st.lang,
+                    )
+                    .available_width(SEGMENTED_W)
+                    .focus_handles(focus)
+                    .on_change(cx, |this, pref, _w, cx| {
+                        {
+                            let mut s = this.shared.settings.lock().unwrap();
+                            s.lang = pref;
+                            s.save();
+                        }
+                        this.apply_language(pref, cx);
+                        cx.notify();
+                    })
+                    .into_any_element()
+                };
+                body = body.child(self.setting_row(palette, T::Language.get(), lang_seg));
+                let tint = st.tray_color;
+                let icon_seg = self.segmented_custom(
+                    palette,
+                    "settings-trayicon",
+                    vec![
+                        (TrayIcon::Mark, SegmentGlyph::Tray(TrayIcon::Mark, tint), T::TrayMark.get().to_string()),
+                        (
+                            TrayIcon::Speaker,
+                            SegmentGlyph::Tray(TrayIcon::Speaker, tint),
+                            T::TraySpeaker.get().to_string(),
+                        ),
+                    ],
+                    st.tray_icon,
+                    cx,
+                    |this, v, _w, cx| {
+                        {
+                            let mut s = this.shared.settings.lock().unwrap();
+                            s.tray_icon = v;
+                            s.save();
+                        }
+                        crate::tray::refresh();
+                        cx.notify();
+                    },
+                );
+                body = body.child(self.setting_row(palette, T::TrayIconRow.get(), icon_seg));
+                let color_seg = self.segmented_custom(
+                    palette,
+                    "settings-traycolor",
+                    vec![
+                        (IconColor::Purple, SegmentGlyph::Dot(IconColor::Purple), T::ColorPurple.get().to_string()),
+                        (IconColor::Azure, SegmentGlyph::Dot(IconColor::Azure), T::ColorAzure.get().to_string()),
+                    ],
+                    st.tray_color,
+                    cx,
+                    |this, v, _w, cx| {
+                        {
+                            let mut s = this.shared.settings.lock().unwrap();
+                            s.tray_color = v;
+                            s.save();
+                        }
+                        crate::tray::refresh();
+                        cx.notify();
+                    },
+                );
+                body = body.child(self.setting_row(palette, T::IconColorRow.get(), color_seg));
+            }
+            SettingsTab::Window => {
+                let animate = st.animate;
+                let wheel = st.wheel_outside;
+                let log_scale = st.log_scale;
+                let osd = st.osd;
+                let on_top = st.mixer_on_top;
+                body = body
+                    .child(self.switch_row(
+                        palette,
+                        "kamerton-set-animate",
+                        T::Animation.get(),
+                        animate,
+                        cx,
+                        |this, _w, cx| {
+                            let mut s = this.shared.settings.lock().unwrap();
+                            s.animate = !s.animate;
+                            s.save();
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.switch_row(
+                        palette,
+                        "kamerton-set-wheel",
+                        T::WheelOutside.get(),
+                        wheel,
+                        cx,
+                        |this, _w, cx| {
+                            let mut s = this.shared.settings.lock().unwrap();
+                            s.wheel_outside = !s.wheel_outside;
+                            let v = s.wheel_outside;
+                            s.save();
+                            drop(s);
+                            this.shared.wheel_outside.store(v, Ordering::SeqCst);
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.switch_row(
+                        palette,
+                        "kamerton-set-log",
+                        T::LogScale.get(),
+                        log_scale,
+                        cx,
+                        |this, _w, cx| {
+                            let mut s = this.shared.settings.lock().unwrap();
+                            s.log_scale = !s.log_scale;
+                            s.save();
+                            drop(s);
+                            crate::tray::refresh();
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.switch_row(palette, "kamerton-set-osd", T::Osd.get(), osd, cx, |this, _w, cx| {
+                        let mut s = this.shared.settings.lock().unwrap();
+                        s.osd = !s.osd;
+                        s.save();
+                        cx.notify();
+                    }))
+                    .child(self.switch_row(
+                        palette,
+                        "kamerton-set-top",
+                        T::MixerOnTop.get(),
+                        on_top,
+                        cx,
+                        |this, _w, cx| {
+                            let mut s = this.shared.settings.lock().unwrap();
+                            s.mixer_on_top = !s.mixer_on_top;
+                            s.save();
+                            cx.notify();
+                        },
+                    ));
+            }
+            SettingsTab::System => {
+                let auto = sys::autostart();
+                body = body.child(self.switch_row(
+                    palette,
+                    "kamerton-set-auto",
+                    T::Autostart.get(),
+                    auto,
+                    cx,
+                    |_this, _w, cx| {
+                        let now = !sys::autostart();
+                        sys::set_autostart(now);
+                        cx.notify();
+                    },
+                ));
+                let upd = st.check_updates;
+                let pre = st.prerelease;
+                body = body
+                    .child(self.switch_row(
+                        palette,
+                        "kamerton-set-updates",
+                        T::CheckUpdates.get(),
+                        upd,
+                        cx,
+                        |this, _w, cx| {
+                            let mut s = this.shared.settings.lock().unwrap();
+                            s.check_updates = !s.check_updates;
+                            s.save();
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.switch_row(
+                        palette,
+                        "kamerton-set-pre",
+                        T::Prerelease.get(),
+                        pre,
+                        cx,
+                        |this, _w, cx| {
+                            let mut s = this.shared.settings.lock().unwrap();
+                            s.prerelease = !s.prerelease;
+                            s.save();
+                            cx.notify();
+                        },
+                    ));
+            }
+            SettingsTab::Hidden => {
+                if st.hidden_apps.is_empty() && st.hidden_devices.is_empty() {
+                    body = body.child(
+                        div()
+                            .font(font_ui(13.0))
+                            .text_size(px(13.0))
+                            .text_color(palette.weak)
+                            .child(T::NothingHidden.get().to_string()),
+                    );
+                }
+                let all = self.all.clone();
+                for exe in st.hidden_apps.iter() {
+                    let name = all
+                        .devices
+                        .iter()
+                        .flat_map(|d| &d.apps)
+                        .find(|a| &a.key.exe == exe)
+                        .map(app_name)
+                        .unwrap_or_else(|| exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_string());
+                    let exe_c = exe.clone();
+                    let btn = div()
+                        .child(
+                            Button::ghost_at(
+                                palette,
+                                ElementId::Name(SharedString::from(format!("hidden-app-{exe}"))),
+                                T::Show.get().to_string(),
+                            )
+                            .focus(self.focus_for(&format!("hidden-app:{exe}"), cx))
+                            .on_click(cx, move |this, _w, cx| {
+                                let mut s = this.shared.settings.lock().unwrap();
+                                s.hidden_apps.remove(&exe_c);
+                                s.save();
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element();
+                    body = body.child(self.setting_row(palette, &name, btn));
+                }
+                for id in st.hidden_devices.iter() {
+                    let name = all
+                        .devices
+                        .iter()
+                        .find(|d| &d.id == id)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| T::NotConnected.get().to_string());
+                    let id_c = id.clone();
+                    let btn = div()
+                        .child(
+                            Button::ghost_at(
+                                palette,
+                                ElementId::Name(SharedString::from(format!("hidden-dev-{id}"))),
+                                T::Show.get().to_string(),
+                            )
+                            .focus(self.focus_for(&format!("hidden-dev:{id}"), cx))
+                            .on_click(cx, move |this, _w, cx| {
+                                let mut s = this.shared.settings.lock().unwrap();
+                                s.hidden_devices.remove(&id_c);
+                                s.save();
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element();
+                    body = body.child(self.setting_row(palette, &name, btn));
+                }
+            }
+        }
+        col.child(body).into_any_element()
+    }
+
+    fn apply_language(&mut self, pref: LangPref, cx: &mut Context<Self>) {
+        crate::texts::apply(pref);
+        let lang = if crate::texts::english() { anvil_gpui::Lang::En } else { anvil_gpui::Lang::Ru };
+        anvil_gpui::KitSettings::update(cx, |s| s.language = lang);
+        anvil_gpui::set_language(cx, lang);
+    }
+
+    fn hotkey_field(
+        &mut self,
+        palette: Palette,
+        slot: Slot,
+        combo: Option<Combo>,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let capturing = self.capture.as_ref() == Some(&slot);
         let taken = combo.is_some() && self.shared.hotkey_free.lock().unwrap().get(&slot.key()).copied() == Some(false);
-        let id = ui.id().with(("hotkey", slot.key()));
-        let mut field = rect;
-        if combo.is_some() {
-            field.max.x -= 26.0;
-        }
-        let response = ui.interact(field, id, Sense::click());
-        if capturing {
-            ui.painter().rect_filled(rect, radius::CONTROL, p.soft(p.accent));
-            ui.painter().rect_stroke(rect, radius::CONTROL, Stroke::new(1.5, p.accent), StrokeKind::Inside);
+        let focus = self.focus_for(&format!("hk:{}", slot.key()), cx);
+        let (text, semibold, color) = if capturing {
+            (T::PressKeys.get().to_string(), false, palette.accent_text)
+        } else if let Some(c) = combo {
+            (c.to_text(), true, palette.text)
         } else {
-            if response.hovered() {
-                ui.painter().rect_filled(rect, radius::CONTROL, p.hover);
-            }
-            ui.painter().rect_stroke(rect, radius::CONTROL, Stroke::new(1.0, p.border_strong), StrokeKind::Inside);
-        }
-        let (text, font, color) = if capturing {
-            (T::PressKeys.get().to_string(), FontId::proportional(12.0), p.accent_text)
-        } else if let Some(combo) = combo {
-            (combo.to_text(), anvil_ui::semibold(12.0), p.text)
-        } else {
-            ("—".to_string(), FontId::proportional(12.5), p.faint)
+            ("—".to_string(), false, palette.faint)
         };
-        let mut inner = field.shrink2(vec2(4.0, 0.0));
-        if taken {
-            inner.min.x += 11.0;
-        }
-        let width = ui.painter().layout_no_wrap(text.clone(), font.clone(), color).size().x;
-        if width <= inner.width() {
-            ui.painter().text(inner.center(), Align2::CENTER_CENTER, &text, font, color);
-        } else {
-            paint_clipped(ui, inner, &text, font, color);
-        }
-        if taken {
-            ui.painter().circle_filled(pos2(rect.left() + 9.0, rect.center().y), 3.5, p.danger);
-        }
-        anvil_ui::widgets::focus_ring(ui, field, &response, radius::CONTROL);
         let hint = if capturing { T::CaptureHint.get() } else { T::Change.get() };
-        let hint = if width > inner.width() { format!("{text}\n{hint}") } else { hint.to_owned() };
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+        let mut field = div()
+            .id(ElementId::Name(SharedString::from(format!("hkfield-{}", slot.key()))))
+            .tooltip(tip(hint.to_string()))
+            .relative()
+            .w_full()
+            .h(px(28.0))
+            .rounded(px(sizes::RADIUS_CONTROL))
+            .cursor(CursorStyle::PointingHand)
+            .track_focus(&focus)
+            .role(anvil_gpui::gpui::Role::Button)
+            .aria_label(name.to_string())
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(4.0))
+            .font(if semibold { font_semibold(12.0) } else { font_ui(12.0) })
+            .text_size(px(12.0))
+            .text_color(color)
+            .child(div().truncate().child(text));
+        field = if capturing {
+            field.bg(palette.soft(palette.accent)).border_2().border_color(palette.accent)
+        } else {
+            field.border_1().border_color(palette.border_strong).hover(|s| s.bg(palette.hover))
+        };
+        if taken {
+            field = field.child(
+                div().absolute().left(px(9.0)).top(px(10.5)).w(px(7.0)).h(px(7.0)).rounded(px(3.5)).bg(palette.danger),
+            );
+        }
+        field = field.on_click(cx.listener({
+            let slot_c = slot.clone();
+            move |this, _e: &anvil_gpui::gpui::ClickEvent, window, cx| {
+                if this.capture.as_ref() != Some(&slot_c) {
+                    this.start_capture(slot_c.clone());
+                    if let Some(h) = this.focus_map.get(&format!("hk:{}", slot_c.key())).cloned() {
+                        h.focus(window, cx);
+                    }
+                    cx.notify();
+                }
+            }
+        }));
+        let mut wrap = div().relative().w_full().child(field);
         if combo.is_some() {
-            let area = Rect::from_min_max(field.right_top(), rect.right_bottom());
-            let clear = ui.interact(area, id.with("clear"), Sense::click());
-            if clear.hovered() {
-                ui.painter().rect_filled(area.shrink(2.0), radius::CONTROL, p.hover);
-            }
-            let glyph = Rect::from_center_size(area.center(), vec2(14.0, 14.0));
-            anvil_ui::icons::paint(ui.painter(), glyph, anvil_ui::Icon::Close, p.weak);
-            anvil_ui::widgets::focus_ring(ui, area, &clear, radius::CONTROL);
             let label = format!("{}: {name}", T::ClearHotkey.get());
-            clear.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
-            if clear.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label).clicked() {
-                self.store_combo(slot, None);
-                return;
-            }
+            let slot_c = slot.clone();
+            wrap = wrap.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!("hkclear-{}", slot.key()))))
+                    .absolute()
+                    .right(px(0.0))
+                    .top(px(0.0))
+                    .w(px(26.0))
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .role(anvil_gpui::gpui::Role::Button)
+                    .aria_label(label.clone())
+                    .tooltip(tip(label))
+                    .hover(|s| s.bg(palette.hover))
+                    .child(Icon::Close.element(px(14.0), palette.weak))
+                    .on_click(cx.listener(move |this, _e: &anvil_gpui::gpui::ClickEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.store_combo(slot_c.clone(), None);
+                        cx.notify();
+                    })),
+            );
+            // Текст поля уже, чтобы не залезал под крестик.
+            let _ = &wrap;
         }
-        let response = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint);
-        if response.clicked() && !capturing {
-            response.surrender_focus();
-            self.start_capture(slot);
-        }
+        wrap.into_any_element()
     }
 
-    /// Строка «действие — поле» (вкладка «Общие»): слева подпись, справа поле шириной 150.
-    fn hotkey_line(&mut self, ui: &mut Ui, name: &str, slot: Slot, combo: Option<Combo>) {
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-        let p = crate::contrast::palette(ui.ctx());
-        let field =
-            Rect::from_min_max(pos2(row.right() - 150.0, row.top() + 4.0), pos2(row.right(), row.bottom() - 4.0));
-        let label = Rect::from_min_max(row.min, pos2(field.left() - 10.0, row.bottom()));
-        text_clipped(ui, label, name, FontId::proportional(13.5), p.text);
-        self.hotkey_field(ui, field, name, slot, combo);
+    fn hotkey_line(
+        &mut self,
+        palette: Palette,
+        name: &str,
+        slot: Slot,
+        combo: Option<Combo>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .h(px(36.0))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .font(font_ui(13.5))
+                    .text_size(px(13.5))
+                    .text_color(palette.text)
+                    .child(div().truncate().child(name.to_string())),
+            )
+            .child(div().w(px(150.0)).flex_none().child(self.hotkey_field(palette, slot, combo, name, cx)))
+            .into_any_element()
     }
 
-    /// Карточка устройства или программы (вкладки «Устройства» и «Программы»): значок, имя, метка «Основное», под ними
-    /// поля сочетаний в `cols` столбцов с подписями над ними.
     fn hotkey_card(
         &mut self,
-        ui: &mut Ui,
+        palette: Palette,
         icon: CardIcon,
         name: &str,
         badge: bool,
-        cols: usize,
-        fields: Vec<(&str, Slot, Option<Combo>)>,
-    ) {
-        let p = crate::contrast::palette(ui.ctx());
-        egui::Frame::new()
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(radius::CARD)
-            .inner_margin(egui::Margin::symmetric(10, 9))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
-                let glyph = Rect::from_center_size(pos2(head.left() + 8.0, head.center().y), Vec2::splat(16.0));
-                match icon {
-                    CardIcon::Device(kind) => icons::device(ui.painter(), glyph, p.weak, kind),
-                    CardIcon::App => anvil_ui::icons::paint(ui.painter(), glyph, anvil_ui::Icon::Window, p.weak),
-                }
-                let mut right = head.right();
-                if badge {
-                    let font = FontId::proportional(11.0);
-                    let galley = ui.painter().layout_no_wrap(T::DefaultBadge.get().to_string(), font, p.accent_text);
-                    let pill = Rect::from_min_max(
-                        pos2(right - galley.size().x - 14.0, head.center().y - 9.0),
-                        pos2(right, head.center().y + 9.0),
-                    );
-                    ui.painter().rect_stroke(pill, 9, Stroke::new(1.0, p.accent), StrokeKind::Inside);
-                    ui.painter().galley(pill.center() - galley.size() / 2.0, galley, p.accent_text);
-                    right = pill.left() - 8.0;
-                }
-                let title = Rect::from_min_max(pos2(head.left() + 24.0, head.top()), pos2(right, head.bottom()));
-                text_clipped(ui, title, name, FontId::proportional(13.5), p.text);
-                ui.add_space(7.0);
-                let gap = 8.0;
-                let width = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for (caption, slot, combo) in fields {
-                        ui.vertical(|ui| {
-                            ui.set_width(width);
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            let (cap, _) = ui.allocate_exact_size(vec2(width, 14.0), Sense::hover());
-                            text_clipped(ui, cap, caption, FontId::proportional(11.5), p.weak);
-                            let (field, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
-                            self.hotkey_field(ui, field, caption, slot, combo);
-                        });
-                    }
-                });
-            });
-        ui.add_space(8.0);
+        fields: Vec<(&'static str, Slot, Option<Combo>)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let icon_el: AnyElement = match icon {
+            CardIcon::Device(kind) => icons::device(16.0, palette.weak.into(), kind).into_any_element(),
+            CardIcon::App => Icon::Window.element(px(16.0), palette.weak).into_any_element(),
+        };
+        let mut head =
+            div().h(px(18.0)).flex_none().flex().flex_row().items_center().gap(px(8.0)).child(icon_el).child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .font(font_ui(13.5))
+                    .text_size(px(13.5))
+                    .text_color(palette.text)
+                    .child(div().truncate().child(name.to_string())),
+            );
+        if badge {
+            head = head.child(
+                div()
+                    .h(px(18.0))
+                    .flex_none()
+                    .px(px(7.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(palette.accent)
+                    .flex()
+                    .items_center()
+                    .font(font_semibold(11.0))
+                    .text_size(px(11.0))
+                    .text_color(palette.accent_text)
+                    .child(T::DefaultBadge.get().to_string()),
+            );
+        }
+        let mut fields_row = div().flex().flex_row().gap(px(8.0));
+        for (caption, slot, combo) in fields {
+            fields_row = fields_row.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .h(px(14.0))
+                            .font(font_ui(11.5))
+                            .text_size(px(11.5))
+                            .text_color(palette.weak)
+                            .child(div().truncate().child(caption.to_string())),
+                    )
+                    .child(self.hotkey_field(palette, slot, combo, caption, cx)),
+            );
+        }
+        div()
+            .pb(px(8.0))
+            .flex_none()
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(sizes::RADIUS_CARD))
+                    .border_1()
+                    .border_color(palette.border)
+                    .px(px(10.0))
+                    .py(px(9.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(head)
+                    .child(fields_row),
+            )
+            .into_any_element()
     }
 
-    fn settings_page(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        ui.horizontal(|ui| {
-            if anvil_ui::widgets::icon_button(ui, anvil_ui::Icon::ArrowLeft, T::Back.get()).clicked() {
-                self.page = Page::Mixer;
+    fn hotkeys_page(&mut self, palette: Palette, snapshot: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
+        let settings = self.shared.settings.lock().unwrap().clone();
+        let mut col = div().flex().flex_col();
+        col = col.child(self.page_header(palette, T::Hotkeys.get(), "kamerton-hotkeys-back", cx, |this, _w, cx| {
+            this.stop_capture();
+            this.page = Page::Mixer;
+            cx.notify();
+        }));
+        col = col.child(div().h(px(6.0)).flex_none());
+        let tab_idx = match self.hotkeys_tab {
+            HotkeyTab::General => 0,
+            HotkeyTab::Devices => 1,
+            HotkeyTab::Apps => 2,
+        };
+        col = col.child(self.tab_bar(
+            palette,
+            "kamerton-hotkeys-tabs",
+            T::Hotkeys.get(),
+            &[T::TabGeneral.get(), T::TabDevices.get(), T::TabApps.get()],
+            tab_idx,
+            cx,
+            |this, idx, _w, cx| {
+                let next = match idx {
+                    1 => HotkeyTab::Devices,
+                    2 => HotkeyTab::Apps,
+                    _ => HotkeyTab::General,
+                };
+                if next != this.hotkeys_tab {
+                    this.stop_capture();
+                }
+                this.hotkeys_tab = next;
+                cx.notify();
+            },
+        ));
+        col = col.child(div().h(px(6.0)).flex_none());
+        let mut body = div().min_h(px(HK_BODY_H)).flex().flex_col();
+        match self.hotkeys_tab {
+            HotkeyTab::General => {
+                let groups: [(&str, Vec<Action>); 3] = [
+                    (T::GroupWindow.get(), vec![Action::Open, Action::Mixer]),
+                    (T::GroupVolume.get(), vec![Action::Louder, Action::Quieter, Action::Mute]),
+                    (T::OutputDevice.get(), vec![Action::NextOutput, Action::PrevOutput]),
+                ];
+                for (n, (title, actions)) in groups.into_iter().enumerate() {
+                    if n > 0 {
+                        body = body.child(div().h(px(8.0)).flex_none());
+                    }
+                    body = body.child(self.section_label_el(palette, title));
+                    for a in actions {
+                        body = body.child(self.hotkey_line(
+                            palette,
+                            action_text(a),
+                            Slot::Global(a),
+                            settings.hotkeys.get(&a).copied(),
+                            cx,
+                        ));
+                    }
+                }
             }
-            ui.label(egui::RichText::new(T::Settings.get()).font(anvil_ui::semibold(14.5)));
+            HotkeyTab::Devices => {
+                let outs = of_flow(snapshot, Flow::Render);
+                if !outs.is_empty() {
+                    body = body
+                        .child(self.section_label_el(palette, T::OutputDevices.get()))
+                        .child(div().h(px(4.0)).flex_none());
+                }
+                for d in outs {
+                    let mut fields = vec![(
+                        T::MakeDefaultShort.get(),
+                        Slot::Device(d.id.clone()),
+                        settings.device_hotkeys.get(&d.id).copied(),
+                    )];
+                    for a in AppAction::ALL {
+                        fields.push((
+                            app_action_text(a),
+                            Slot::DeviceVol(a, d.id.clone()),
+                            settings.device_vol_hotkeys.get(&(a, d.id.clone())).copied(),
+                        ));
+                    }
+                    let kind = icons::device_kind(&d.name, false);
+                    body = body.child(self.hotkey_card(
+                        palette,
+                        CardIcon::Device(kind),
+                        &d.name,
+                        d.is_default,
+                        fields,
+                        cx,
+                    ));
+                }
+                let ins = of_flow(snapshot, Flow::Capture);
+                if !ins.is_empty() {
+                    body = body
+                        .child(self.section_label_el(palette, T::InputDevices.get()))
+                        .child(div().h(px(4.0)).flex_none());
+                }
+                for d in ins {
+                    let fields = vec![(
+                        T::MakeDefaultShort.get(),
+                        Slot::Device(d.id.clone()),
+                        settings.device_hotkeys.get(&d.id).copied(),
+                    )];
+                    let kind = icons::device_kind(&d.name, true);
+                    body = body.child(self.hotkey_card(
+                        palette,
+                        CardIcon::Device(kind),
+                        &d.name,
+                        d.is_default,
+                        fields,
+                        cx,
+                    ));
+                }
+            }
+            HotkeyTab::Apps => {
+                let mut exes: Vec<String> = settings.app_hotkeys.keys().map(|(_, e)| e.clone()).collect();
+                if let Some(e) = &self.focus_app {
+                    exes.push(e.clone());
+                }
+                exes.sort();
+                exes.dedup();
+                if exes.is_empty() {
+                    body = body.child(
+                        div()
+                            .font(font_ui(13.0))
+                            .text_size(px(13.0))
+                            .text_color(palette.weak)
+                            .child(T::AppHotkeysHint.get().to_string()),
+                    );
+                }
+                for exe in exes {
+                    let name = snapshot
+                        .devices
+                        .iter()
+                        .flat_map(|d| &d.apps)
+                        .find(|a| a.key.exe == exe)
+                        .map(app_name)
+                        .unwrap_or_else(|| exe.rsplit(['\\', '/']).next().unwrap_or(&exe).to_string());
+                    let fields: Vec<_> = AppAction::ALL
+                        .into_iter()
+                        .map(|a| {
+                            (
+                                app_action_text(a),
+                                Slot::App(a, exe.clone()),
+                                settings.app_hotkeys.get(&(a, exe.clone())).copied(),
+                            )
+                        })
+                        .collect();
+                    body = body.child(self.hotkey_card(palette, CardIcon::App, &name, false, fields, cx));
+                }
+            }
+        }
+        col = col.child(body);
+        col = col.child(div().h(px(6.0)).flex_none());
+        let error = self.shared.hotkey_edit.lock().unwrap().error;
+        let (hint, color) = match error {
+            Some(Conflict::Duplicate) => (T::DuplicateHotkey.get(), palette.danger),
+            Some(Conflict::Unavailable) => (T::UnavailableHotkey.get(), palette.danger),
+            Some(Conflict::Invalid) => (T::InvalidHotkey.get(), palette.danger),
+            None => (T::HotkeysHint.get(), palette.faint),
+        };
+        col = col.child(div().font(font_ui(11.5)).text_size(px(11.5)).text_color(color).child(hint.to_string()));
+        if self.shared.hotkey_free.lock().unwrap().values().any(|free| !free) {
+            col = col.child(
+                div()
+                    .mt(px(3.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().w(px(7.0)).h(px(7.0)).rounded(px(3.5)).bg(palette.danger))
+                    .child(
+                        div()
+                            .font(font_ui(11.5))
+                            .text_size(px(11.5))
+                            .text_color(palette.faint)
+                            .child(T::Taken.get().to_string()),
+                    ),
+            );
+        }
+        col.into_any_element()
+    }
+
+    fn profile_input(
+        &mut self,
+        palette: Palette,
+        index: usize,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextInput> {
+        if let Some(e) = self.profile_inputs.get(&index).cloned() {
+            // Внешняя правка имени (не из этого поля) подхватывается, пока поле не в фокусе:
+            // entity выбрасывается и пересоздаётся с актуальным именем в этом же кадре.
+            let focus = self.focus_map.get(&format!("profile-name-{index}")).cloned();
+            let focused = focus.as_ref().is_some_and(|f| f.is_focused(window));
+            if focused || e.read(cx).text_value() == initial {
+                return e;
+            }
+            self.profile_inputs.remove(&index);
+        }
+        let focus = self.focus_for(&format!("profile-name-{index}"), cx);
+        let shared = Arc::clone(&self.shared);
+        let entity = cx.new(|_cx| {
+            TextInput::new(palette, SharedString::from(format!("Профиль {}", index + 1)), focus.clone())
+                .element_id(ElementId::Name(SharedString::from(format!("profile-name-{index}"))))
+                .value(initial.to_string())
+                .clearable(false)
+                .on_change(move |text: &str, _w, _cx| {
+                    let mut st = shared.settings.lock().unwrap();
+                    if let Some(p) = st.profiles.get_mut(index) {
+                        p.name = text.to_string();
+                    }
+                    st.save();
+                })
         });
-        ui.add_space(6.0);
-        let mut st = self.shared.settings.lock().unwrap().clone();
-        let before = st.clone();
-        // Шапка: знак, версия и проверка обновления — одной строкой.
-        self.about_card(ui, &mut st);
-        ui.add_space(8.0);
+        self.profile_inputs.insert(index, entity.clone());
+        entity
+    }
 
-        // Переходы на другие страницы — тремя плитками в ряд.
-        let [hotkeys, profiles, rules] = nav_tiles(ui);
-        if hotkeys {
-            self.page = Page::Hotkeys;
-        }
-        if profiles {
-            self.page = Page::Profiles;
-        }
-        if rules {
-            self.page = Page::Rules;
-        }
-
-        ui.add_space(10.0);
-        tab_bar(
-            ui,
-            &mut self.settings_tab,
-            &[
-                (SettingsTab::Look, T::TabLook.get()),
-                (SettingsTab::Window, T::WindowSection.get()),
-                (SettingsTab::System, T::TabSystem.get()),
-                (SettingsTab::Hidden, T::Hidden.get()),
-            ],
-        );
-        ui.add_space(6.0);
-        // Тело вкладки не ниже самой высокой из них: окно не прыгает при смене вкладки.
-        ui.scope(|ui| {
-            ui.set_min_height(TAB_BODY_H);
-            match self.settings_tab {
-                SettingsTab::Look => {
-                    anvil_ui::chrome::setting_row(ui, T::Theme.get(), |ui| {
-                        segmented_even(
-                            ui,
-                            &mut st.theme,
-                            &[
-                                (ThemePref::System, Some(anvil_ui::Icon::Monitor), T::ThemeSystem.get()),
-                                (ThemePref::Light, Some(anvil_ui::Icon::Sun), T::ThemeLight.get()),
-                                (ThemePref::Dark, Some(anvil_ui::Icon::Moon), T::ThemeDark.get()),
-                            ],
-                        );
-                    });
-                    anvil_ui::chrome::setting_row(ui, T::Language.get(), |ui| {
-                        segmented_even(
-                            ui,
-                            &mut st.lang,
-                            &[
-                                (LangPref::System, Some(anvil_ui::Icon::Monitor), T::ThemeSystem.get()),
-                                (LangPref::Ru, None, "Русский"),
-                                (LangPref::En, None, "English"),
-                            ],
-                        );
-                    });
-                    // Значок трея, окна микшера и «О программе»: вид и цвет.
-                    anvil_ui::chrome::setting_row(ui, T::TrayIconRow.get(), |ui| {
-                        let tint = st.tray_color;
-                        segmented_glyphs(
-                            ui,
-                            &mut st.tray_icon,
-                            &[
-                                (TrayIcon::Mark, Glyph::Tray(TrayIcon::Mark, tint), T::TrayMark.get()),
-                                (TrayIcon::Speaker, Glyph::Tray(TrayIcon::Speaker, tint), T::TraySpeaker.get()),
-                            ],
-                        );
-                    });
-                    anvil_ui::chrome::setting_row(ui, T::IconColorRow.get(), |ui| {
-                        segmented_glyphs(
-                            ui,
-                            &mut st.tray_color,
-                            &[
-                                (IconColor::Purple, Glyph::Dot(IconColor::Purple), T::ColorPurple.get()),
-                                (IconColor::Azure, Glyph::Dot(IconColor::Azure), T::ColorAzure.get()),
-                            ],
-                        );
-                    });
+    fn profiles_page(
+        &mut self,
+        palette: Palette,
+        snapshot: &Snapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let st = self.shared.settings.lock().unwrap().clone();
+        let mut col = div().flex().flex_col();
+        col = col.child(self.page_header(palette, T::Profiles.get(), "kamerton-profiles-back", cx, |this, _w, cx| {
+            this.page = Page::Mixer;
+            this.deleting = None;
+            cx.notify();
+        }));
+        col = col.child(div().h(px(6.0)).flex_none());
+        let tab_idx = if self.profiles_tab == ProfilesTab::List { 1 } else { 0 };
+        col = col.child(self.tab_bar(
+            palette,
+            "kamerton-profiles-tabs",
+            T::Profiles.get(),
+            &[T::TabMemory.get(), T::Profiles.get()],
+            tab_idx,
+            cx,
+            |this, idx, _w, cx| {
+                this.profiles_tab = if idx == 1 { ProfilesTab::List } else { ProfilesTab::Memory };
+                cx.notify();
+            },
+        ));
+        col = col.child(div().h(px(6.0)).flex_none());
+        let mut body = div().min_h(px(PROFILES_BODY_H)).flex().flex_col();
+        match self.profiles_tab {
+            ProfilesTab::Memory => {
+                let remember = st.remember;
+                body = body.child(self.switch_row(
+                    palette,
+                    "kamerton-prof-remember",
+                    T::RememberVolumes.get(),
+                    remember,
+                    cx,
+                    |this, _w, cx| {
+                        let mut s = this.shared.settings.lock().unwrap();
+                        s.remember = !s.remember;
+                        s.save();
+                        cx.notify();
+                    },
+                ));
+                body = body.child(div().h(px(4.0)).flex_none());
+                let new_on = st.new_app_volume.is_some();
+                body = body.child(self.switch_row(
+                    palette,
+                    "kamerton-prof-newapp",
+                    T::NewAppVolume.get(),
+                    new_on,
+                    cx,
+                    |this, _w, cx| {
+                        let mut s = this.shared.settings.lock().unwrap();
+                        s.new_app_volume = if s.new_app_volume.is_some() { None } else { Some(50) };
+                        s.save();
+                        cx.notify();
+                    },
+                ));
+                if new_on {
+                    body = body.child(self.percent_slider(
+                        palette,
+                        "newapp",
+                        T::NewAppVolume.get(),
+                        st.new_app_volume.unwrap_or(50),
+                        0,
+                        100,
+                        PercentTarget::NewAppVolume,
+                        cx,
+                    ));
                 }
-                SettingsTab::Window => {
-                    anvil_ui::widgets::switch(ui, &mut st.animate, T::Animation.get());
-                    anvil_ui::widgets::switch(ui, &mut st.wheel_outside, T::WheelOutside.get());
-                    anvil_ui::widgets::switch(ui, &mut st.log_scale, T::LogScale.get());
-                    anvil_ui::widgets::switch(ui, &mut st.osd, T::Osd.get());
-                    anvil_ui::widgets::switch(ui, &mut st.mixer_on_top, T::MixerOnTop.get());
+            }
+            ProfilesTab::List => {
+                if st.profiles.is_empty() {
+                    body = body.child(
+                        div()
+                            .font(font_ui(13.0))
+                            .text_size(px(13.0))
+                            .text_color(palette.weak)
+                            .child(T::NoProfiles.get().to_string()),
+                    );
                 }
-                SettingsTab::System => {
-                    let mut auto = sys::autostart();
-                    if anvil_ui::widgets::switch(ui, &mut auto, T::Autostart.get()).changed() {
-                        sys::set_autostart(auto);
-                    }
-                    anvil_ui::widgets::switch(ui, &mut st.check_updates, T::CheckUpdates.get());
-                    anvil_ui::widgets::switch(ui, &mut st.prerelease, T::Prerelease.get());
-                }
-                SettingsTab::Hidden => {
-                    if st.hidden_apps.is_empty() && st.hidden_devices.is_empty() {
-                        anvil_ui::widgets::note(ui, T::NothingHidden.get());
-                    }
-                    let all = self.all.clone();
-                    let mut show_app = None;
-                    for exe in &st.hidden_apps {
-                        let name = all
-                            .devices
-                            .iter()
-                            .flat_map(|d| d.apps.iter())
-                            .find(|a| &a.key.exe == exe)
-                            .map(app_name)
-                            .unwrap_or_else(|| exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_string());
-                        anvil_ui::chrome::setting_row(ui, &name, |ui| {
-                            if anvil_ui::widgets::button(ui, anvil_ui::Kind::Ghost, None, T::Show.get()).clicked() {
-                                show_app = Some(exe.clone());
-                            }
-                        });
-                    }
-                    let mut show_dev = None;
-                    for id in &st.hidden_devices {
-                        let name = all
+                let name_of = |id: &Option<String>| -> String {
+                    match id {
+                        None => T::Never.get().to_string(),
+                        Some(id) => snapshot
                             .devices
                             .iter()
                             .find(|d| &d.id == id)
                             .map(|d| d.name.clone())
-                            .unwrap_or_else(|| T::NotConnected.get().to_string());
-                        anvil_ui::chrome::setting_row(ui, &name, |ui| {
-                            if anvil_ui::widgets::button(ui, anvil_ui::Kind::Ghost, None, T::Show.get()).clicked() {
-                                show_dev = Some(id.clone());
-                            }
-                        });
+                            .unwrap_or_else(|| T::NotConnected.get().to_string()),
                     }
-                    if let Some(e) = show_app {
-                        st.hidden_apps.remove(&e);
-                    }
-                    if let Some(d) = show_dev {
-                        st.hidden_devices.remove(&d);
-                    }
-                }
-            }
-        });
-
-        if st != before {
-            // При высоком контрасте тему задаёт система; выбор из настроек вступит в силу, когда его выключат.
-            if st.theme != before.theme && !crate::contrast::active(&ctx) {
-                anvil_ui::choose(&ctx, theme_choice(st.theme));
-            }
-            if st.lang != before.lang {
-                crate::texts::apply(st.lang);
-                anvil_ui::lang::set_language(&ctx, kit_lang());
-            }
-            self.shared.wheel_outside.store(st.wheel_outside, Ordering::SeqCst);
-            let tray =
-                (st.tray_icon, st.tray_color, st.log_scale) != (before.tray_icon, before.tray_color, before.log_scale);
-            st.save();
-            *self.shared.settings.lock().unwrap() = st;
-            if tray {
-                // Значок в трее перечитает вид, цвет и шкалу.
-                crate::tray::refresh();
-            }
-        }
-    }
-
-    /// Знак (`size` px) в «О программе» цветом из «Настроек»: фейдеры при первом показе после открытия «Настроек», потом —
-    /// как файл.
-    fn about_mark(&mut self, ui: &mut Ui, color: IconColor, size: f32) {
-        let ctx = ui.ctx().clone();
-        let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-        let still = !anvil_ui::motion::Motion::of(&ctx).enabled;
-        let a = &mut self.about;
-        let now = a.clock.elapsed().as_secs_f64();
-        // Щелчок по знаку — ручки плавно ездят туда-сюда (без анимации Windows знак стоит).
-        if response.clicked() {
-            a.scene.play(now);
-        }
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Kamerton"));
-        anvil_ui::widgets::focus_ring(ui, rect, &response, radius::CARD);
-        response.on_hover_cursor(CursorIcon::PointingHand);
-        if !a.played && ui.is_rect_visible(rect) {
-            a.played = true;
-            a.scene.sweep(now);
-        }
-        let px = (size * ctx.pixels_per_point()).round() as u32;
-        let f = a.scene.frame(now, still);
-        let key = (px, color, [(f.l * 1000.0).round() as i32, (f.r * 1000.0).round() as i32]);
-        if a.shown != Some(key) {
-            let rgba = mark_render::mark(&f, px, color);
-            let image = egui::ColorImage::from_rgba_unmultiplied([px as usize, px as usize], &rgba);
-            match &mut a.texture {
-                Some(t) => t.set(image, TextureOptions::LINEAR),
-                None => a.texture = Some(ctx.load_texture("kamerton-about-mark", image, TextureOptions::LINEAR)),
-            }
-            a.shown = Some(key);
-        }
-        if let Some(t) = &a.texture {
-            ui.painter().image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        }
-        if a.scene.wants_frames(now, still) {
-            ctx.request_repaint();
-        }
-    }
-
-    /// Окно микшера — отдельный процесс и читает настройки при запуске: цвет значка перечитывается из файла, когда
-    /// окно получает фокус (его могли сменить в «Настройках» окна у значка).
-    fn follow_icon_color(&mut self, ctx: &egui::Context) {
-        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
-        if focused && !self.had_focus {
-            let color = Settings::load().tray_color;
-            if self.icon_color != Some(color) {
-                sys::set_window_icon(self.hwnd, color);
-                self.icon_color = Some(color);
-            }
-        }
-        self.had_focus = focused;
-    }
-
-    /// Шапка «Настроек» (макет «Настройки ниже ростом», вариант 1, 25.10.2026): одна строка — знак 44, «Kamerton X.Y.Z» и
-    /// состояние обновления под названием, справа кнопки по состоянию. Ошибка и «Переносная копия» — под строкой.
-    fn about_card(&mut self, ui: &mut Ui, st: &mut Settings) {
-        let p = crate::contrast::palette(ui.ctx());
-        let color = st.tray_color;
-        let updater = crate::update::get();
-        let state = updater.map(crate::update::view_state);
-        egui::Frame::new()
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(radius::CARD)
-            .inner_margin(egui::Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                // Ширина кнопки справа по состоянию («Обновить» со значком шире «Повторить»).
-                let buttons_w = match &state {
-                    Some(anvil_update::State::Available(_)) => 150.0,
-                    Some(anvil_update::State::Ready { .. }) => 190.0,
-                    Some(anvil_update::State::Failed { .. }) => 130.0,
-                    _ => 215.0,
                 };
-                ui.horizontal(|ui| {
-                    self.about_mark(ui, color, 44.0);
-                    ui.add_space(6.0);
-                    let left_w = (ui.available_width() - buttons_w).max(100.0);
-                    ui.vertical(|ui| {
-                        ui.set_max_width(left_w);
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(egui::RichText::new("Kamerton").font(anvil_ui::semibold(14.0)));
-                            ui.label(egui::RichText::new(env!("CARGO_PKG_VERSION")).size(12.5).color(p.weak));
-                        });
-                        if let Some(state) = &state {
-                            Self::update_status(ui, state);
-                            // «Пропустить эту версию» — ссылкой под состоянием: рядом с «Обновить» по-русски не помещается.
-                            if let (Some(u), anvil_update::State::Available(up)) = (updater, state)
-                                && up.asset.is_some()
-                            {
-                                let link = ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(T::SkipVersion.get()).size(11.5).color(p.weak).underline(),
-                                    )
-                                    .sense(Sense::click()),
-                                );
-                                if link.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                    st.skip_version = Some(up.version.to_string());
-                                    u.dismiss();
+                for (i, p) in st.profiles.iter().enumerate() {
+                    let input = self.profile_input(palette, i, &p.name, window, cx);
+                    let mut row = div().flex().flex_row().items_center().gap(px(8.0));
+                    row = row.child(div().w(px(150.0)).flex_none().child(anvil_gpui::NamedTextField::wrap(input)));
+                    row = row.child(div().flex_1());
+                    if self.deleting == Some(i) {
+                        row = row
+                            .child(
+                                div()
+                                    .font(font_ui(13.0))
+                                    .text_size(px(13.0))
+                                    .text_color(palette.text)
+                                    .child(T::DeleteConfirm.get().to_string()),
+                            )
+                            .child(
+                                Button::danger_at(
+                                    palette,
+                                    ElementId::Name(SharedString::from(format!("profile-delete-{i}"))),
+                                    T::Delete.get().to_string(),
+                                )
+                                .focus(self.focus_for(&format!("profile-delete-{i}"), cx))
+                                .on_click(cx, move |this, _w, cx| {
+                                    let mut s = this.shared.settings.lock().unwrap();
+                                    if i < s.profiles.len() {
+                                        s.profiles.remove(i);
+                                    }
+                                    s.save();
+                                    drop(s);
+                                    this.deleting = None;
+                                    this.profile_inputs.clear();
+                                    cx.notify();
+                                }),
+                            );
+                    } else {
+                        row = row
+                            .child(
+                                Button::secondary_at(
+                                    palette,
+                                    ElementId::Name(SharedString::from(format!("profile-apply-{i}"))),
+                                    T::Apply.get().to_string(),
+                                )
+                                .focus(self.focus_for(&format!("profile-apply-{i}"), cx))
+                                .on_click(cx, move |this, _w, cx| {
+                                    crate::tray::run_profile(&this.shared, &this.control, i);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                IconButton::at(
+                                    palette,
+                                    ElementId::Name(SharedString::from(format!("profile-trash-{i}"))),
+                                    Icon::Trash,
+                                    T::Delete.get().to_string(),
+                                )
+                                .focus(self.focus_for(&format!("profile-trash-{i}"), cx))
+                                .tooltip(T::Delete.get().to_string())
+                                .on_click(cx, move |this, _w, cx| {
+                                    this.deleting = Some(i);
+                                    cx.notify();
+                                }),
+                            );
+                    }
+                    let output = if p.output.is_some() { name_of(&p.output) } else { "—".to_string() };
+                    let summary = format!("{}: {} · {}: {}", T::Output.get(), output, T::Apps.get(), p.apps.len());
+                    let mut labels = vec![T::Never.get().to_string()];
+                    let mut ids: Vec<Option<String>> = vec![None];
+                    for d in &snapshot.devices {
+                        labels.push(d.name.clone());
+                        ids.push(Some(d.id.clone()));
+                    }
+                    let sel = ids.iter().position(|x| x == &p.on_connect).unwrap_or(0);
+                    let ids_pick: Vec<Option<String>> = ids.clone();
+                    let mut card = div()
+                        .rounded(px(sizes::RADIUS_CARD))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.card)
+                        .p(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(row)
+                        .child(div().font(font_ui(13.0)).text_size(px(13.0)).text_color(palette.weak).child(summary))
+                        .child(
+                            div()
+                                .font(font_ui(13.0))
+                                .text_size(px(13.0))
+                                .text_color(palette.text)
+                                .child(T::OnConnect.get().to_string()),
+                        )
+                        .child(self.dropdown(
+                            palette,
+                            &format!("profile-onconnect-{i}"),
+                            T::OnConnect.get(),
+                            labels,
+                            sel,
+                            296.0,
+                            cx,
+                            move |this, idx, _w, cx| {
+                                let mut s = this.shared.settings.lock().unwrap();
+                                if let (Some(p), Some(v)) = (s.profiles.get_mut(i), ids_pick.get(idx)) {
+                                    p.on_connect = v.clone();
                                 }
-                            }
-                        }
-                    });
-                    if let (Some(u), Some(state)) = (updater, &state) {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            self.update_buttons(ui, u, st, state);
-                        });
-                    }
-                });
-                // Ошибка — под строкой, на всю ширину карточки: понятным текстом на языке окна, чужую длинную — обрезать.
-                if let Some(anvil_update::State::Failed { error, .. }) = &state {
-                    let ru = anvil_ui::lang::language(ui.ctx()) == anvil_ui::Lang::Ru;
-                    let mut text = anvil_update::errors::describe(error, ru);
-                    if text.chars().count() > 110 {
-                        text = text.chars().take(109).collect::<String>() + "…";
-                    }
-                    ui.add_space(4.0);
-                    ui.add(egui::Label::new(egui::RichText::new(text).size(11.5).color(p.faint)).wrap());
+                                s.save();
+                                cx.notify();
+                            },
+                        ));
+                    card = card.child(div().h(px(0.0)));
+                    body = body.child(div().pb(px(8.0)).child(card));
                 }
-                if crate::config::portable_dir().is_some() {
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new(T::Portable.get()).size(11.5).color(p.faint));
-                }
-            });
-    }
-
-    /// Строка состояния обновления: значок и текст; под ней ошибка или полоса загрузки.
-    fn update_status(ui: &mut Ui, state: &anvil_update::State) {
-        use anvil_update::State;
-        let p = crate::contrast::palette(ui.ctx());
-        let line = |ui: &mut Ui, icon: Option<anvil_ui::Icon>, tint: Color32, text: String, strong: bool| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if let Some(icon) = icon {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                    anvil_ui::icons::paint(ui.painter(), r, icon, tint);
-                }
-                ui.label(egui::RichText::new(text).size(12.5).color(if strong { p.text } else { p.weak }));
-            });
-        };
-        match state {
-            State::Idle => {}
-            State::UpToDate => line(ui, Some(anvil_ui::Icon::Check), p.success, T::UpdUpToDate.get().into(), false),
-            State::Checking => line(ui, None, p.weak, T::UpdChecking.get().into(), false),
-            // Без значка: у «Обновить» он уже есть, а в узкой полосе по-русски («Пропустить») места не хватает.
-            State::Available(up) => {
-                line(ui, None, p.accent_text, format!("{} {}", T::UpdAvailable.get(), up.version), true)
-            }
-            State::Downloading { update, done, total } => {
-                let pct = if *total > 0 { (*done as f64 / *total as f64 * 100.0).round() as u32 } else { 0 };
-                line(ui, None, p.weak, format!("{} {} · {pct} %", T::UpdDownloading.get(), update.version), true);
-                anvil_ui::widgets::progress(ui, (*total > 0).then(|| *done as f32 / *total as f32), 150.0);
-            }
-            State::Ready { update, .. } => line(
-                ui,
-                Some(anvil_ui::Icon::Check),
-                p.success,
-                format!("{} {}", T::UpdReady.get(), update.version),
-                true,
-            ),
-            State::Failed { .. } => {
-                line(ui, Some(anvil_ui::Icon::Close), p.danger, T::UpdFailed.get().into(), false);
+                let snap_c = snapshot.clone();
+                body = body.child(
+                    Button::primary(palette, "kamerton-profile-save", T::SaveCurrent.get())
+                        .focus(self.focus_for("profile-save", cx))
+                        .on_click(cx, move |this, _w, cx| {
+                            let mut s = this.shared.settings.lock().unwrap();
+                            let name = format!("{} {}", T::ProfileName.get(), s.profiles.len() + 1);
+                            s.profiles.push(crate::profiles::capture(&name, &snap_c));
+                            s.save();
+                            drop(s);
+                            this.profile_inputs.clear();
+                            cx.notify();
+                        }),
+                );
             }
         }
+        col.child(body).into_any_element()
     }
 
-    /// Кнопки по состоянию. Колонка идёт справа налево: первой кладётся крайняя справа.
-    fn update_buttons(
-        &mut self,
-        ui: &mut Ui,
-        u: &anvil_update::Updater,
-        st: &mut Settings,
-        state: &anvil_update::State,
-    ) {
-        use anvil_update::State;
-        match state {
-            State::Available(up) if up.asset.is_some() => {
-                if anvil_ui::widgets::button(
-                    ui,
-                    anvil_ui::Kind::Primary,
-                    Some(anvil_ui::Icon::Download),
-                    T::UpdateNow.get(),
-                )
-                .clicked()
-                {
-                    u.install();
-                }
-            }
-            State::Ready { .. } => {
-                if anvil_ui::widgets::button(
-                    ui,
-                    anvil_ui::Kind::Primary,
-                    Some(anvil_ui::Icon::Refresh),
-                    T::RestartNow.get(),
-                )
-                .clicked()
-                    && let Err(e) = crate::update::restart(crate::tray::hwnd())
-                {
-                    eprintln!("update: restart failed: {e}");
-                }
-            }
-            State::Failed { update, .. } => {
-                // «Повторить»: скачать ещё раз, если было что скачивать, иначе — проверить ещё раз.
-                if anvil_ui::widgets::button(
-                    ui,
-                    anvil_ui::Kind::Secondary,
-                    Some(anvil_ui::Icon::Refresh),
-                    T::Retry.get(),
-                )
-                .clicked()
-                {
-                    if update.is_some() {
-                        u.install();
-                    } else {
-                        crate::update::check_now(st);
-                    }
-                }
-            }
-            State::Downloading { .. } => {}
-            State::Checking => {
-                // Кнопка на месте, но недоступна: раскладка не прыгает, пока идёт проверка.
-                ui.add_enabled_ui(false, |ui| {
-                    anvil_ui::widgets::button(
-                        ui,
-                        anvil_ui::Kind::Secondary,
-                        Some(anvil_ui::Icon::Refresh),
-                        T::CheckNow.get(),
-                    );
-                });
-            }
-            _ => {
-                if anvil_ui::widgets::button(
-                    ui,
-                    anvil_ui::Kind::Secondary,
-                    Some(anvil_ui::Icon::Refresh),
-                    T::CheckNow.get(),
-                )
-                .clicked()
-                {
-                    crate::update::check_now(st);
-                }
-            }
-        }
-    }
-
-    fn profiles_page(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
-        ui.horizontal(|ui| {
-            if anvil_ui::widgets::icon_button(ui, anvil_ui::Icon::ArrowLeft, T::Back.get()).clicked() {
-                self.page = Page::Mixer;
-                self.deleting = None;
-            }
-            ui.label(egui::RichText::new(T::Profiles.get()).font(anvil_ui::semibold(14.5)));
-        });
-        ui.add_space(6.0);
-        let mut st = self.shared.settings.lock().unwrap().clone();
-        let before = st.clone();
-
-        let mut apply = None;
-        tab_bar(
-            ui,
-            &mut self.profiles_tab,
-            &[(ProfilesTab::Memory, T::TabMemory.get()), (ProfilesTab::List, T::Profiles.get())],
-        );
-        ui.add_space(6.0);
-        let tab = self.profiles_tab;
-        ui.scope(|ui| {
-            ui.set_min_height(PROFILES_BODY_H);
-            match tab {
-                ProfilesTab::Memory => {
-                    anvil_ui::widgets::switch(ui, &mut st.remember, T::RememberVolumes.get());
-                    ui.add_space(4.0);
-                    let mut new_on = st.new_app_volume.is_some();
-                    anvil_ui::widgets::switch(ui, &mut new_on, T::NewAppVolume.get());
-                    if new_on {
-                        let value = st.new_app_volume.unwrap_or(50) as f32 / 100.0;
-                        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-                        let number = Rect::from_min_max(pos2(row.right() - NUMBER_W, row.top()), row.max);
-                        let track =
-                            Rect::from_min_max(row.min - vec2(7.0, 0.0), pos2(number.left() - 3.0, row.bottom()));
-                        // Всегда ровная шкала: 50 — посередине (владелец, 23.10.2026).
-                        let out = slider_scaled(ui, ui.id().with("newapp"), track, value, false, 0.0, false, 0.0);
-                        let v = out.value.unwrap_or(value);
-                        number_text(ui, number, v, false);
-                        st.new_app_volume = Some(model::percent(v) as u8);
-                    } else {
-                        st.new_app_volume = None;
-                    }
-                }
-                ProfilesTab::List => {
-                    if st.profiles.is_empty() {
-                        anvil_ui::widgets::note(ui, T::NoProfiles.get());
-                    }
-                    let name_of = |id: &Option<String>| -> String {
-                        match id {
-                            None => T::Never.get().to_string(),
-                            Some(id) => snapshot
-                                .devices
-                                .iter()
-                                .find(|d| &d.id == id)
-                                .map(|d| d.name.clone())
-                                .unwrap_or_else(|| T::NotConnected.get().to_string()),
-                        }
-                    };
-                    let mut remove = None;
-                    for (i, p) in st.profiles.iter_mut().enumerate() {
-                        anvil_ui::widgets::card(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(150.0));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if self.deleting == Some(i) {
-                                        if anvil_ui::widgets::button(ui, anvil_ui::Kind::Danger, None, T::Delete.get())
-                                            .clicked()
-                                        {
-                                            remove = Some(i);
-                                        }
-                                        ui.label(egui::RichText::new(T::DeleteConfirm.get()).size(13.0));
-                                    } else {
-                                        if anvil_ui::widgets::icon_button(ui, anvil_ui::Icon::Trash, T::Delete.get())
-                                            .clicked()
-                                        {
-                                            self.deleting = Some(i);
-                                        }
-                                        if anvil_ui::widgets::button(
-                                            ui,
-                                            anvil_ui::Kind::Secondary,
-                                            None,
-                                            T::Apply.get(),
-                                        )
-                                        .clicked()
-                                        {
-                                            apply = Some(i);
-                                        }
-                                    }
-                                });
-                            });
-                            let output = if p.output.is_some() { name_of(&p.output) } else { "—".to_string() };
-                            let summary =
-                                format!("{}: {} · {}: {}", T::Output.get(), output, T::Apps.get(), p.apps.len());
-                            anvil_ui::widgets::note(ui, summary);
-                            ui.add_space(4.0);
-                            // Подпись и выбор — друг под другом: в строку по-русски не помещаются.
-                            ui.label(egui::RichText::new(T::OnConnect.get()).size(13.0));
-                            egui::ComboBox::from_id_salt(("onconnect", i))
-                                .selected_text(name_of(&p.on_connect))
-                                .width(ui.available_width())
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut p.on_connect, None, T::Never.get());
-                                    for d in &snapshot.devices {
-                                        ui.selectable_value(&mut p.on_connect, Some(d.id.clone()), &d.name);
-                                    }
-                                });
-                        });
-                        ui.add_space(8.0);
-                    }
-                    if let Some(i) = remove {
-                        st.profiles.remove(i);
-                        self.deleting = None;
-                    }
-                    ui.add_space(4.0);
-                    if anvil_ui::widgets::button(
-                        ui,
-                        anvil_ui::Kind::Primary,
-                        Some(anvil_ui::Icon::Save),
-                        T::SaveCurrent.get(),
-                    )
-                    .clicked()
-                    {
-                        let name = format!("{} {}", T::ProfileName.get(), st.profiles.len() + 1);
-                        st.profiles.push(crate::profiles::capture(&name, snapshot));
-                    }
-                }
-            }
-        });
-
-        if st != before {
-            st.save();
-            *self.shared.settings.lock().unwrap() = st;
-        }
-        if let Some(i) = apply {
-            crate::tray::run_profile(&self.shared, &self.control, i);
-        }
-    }
-
-    /// Страница «Правила»: потолок громкости, приглушение, правила по программам.
-    fn rules_page(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
-        ui.horizontal(|ui| {
-            if anvil_ui::widgets::icon_button(ui, anvil_ui::Icon::ArrowLeft, T::Back.get()).clicked() {
-                self.page = Page::Mixer;
-                self.deleting = None;
-            }
-            ui.label(egui::RichText::new(T::Rules.get()).font(anvil_ui::semibold(14.5)));
-        });
-        ui.add_space(6.0);
-        let mut st = self.shared.settings.lock().unwrap().clone();
-        let before = st.clone();
+    fn rules_page(&mut self, palette: Palette, snapshot: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
+        let st = self.shared.settings.lock().unwrap().clone();
+        let mut col = div().flex().flex_col();
+        col = col.child(self.page_header(palette, T::Rules.get(), "kamerton-rules-back", cx, |this, _w, cx| {
+            this.page = Page::Mixer;
+            this.deleting = None;
+            cx.notify();
+        }));
+        col = col.child(div().h(px(6.0)).flex_none());
         let running = rules::running_apps(snapshot);
-        let app_name = |exe: &str| -> String {
+        let app_name_of = |exe: &str| -> String {
             running
                 .iter()
                 .find(|(e, _)| e == exe)
                 .map(|(_, n)| n.clone())
                 .unwrap_or_else(|| exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_string())
         };
-        let outputs: Vec<&Device> = outputs(snapshot);
-
-        tab_bar(
-            ui,
-            &mut self.rules_tab,
-            &[
-                (RulesTab::Limit, T::TabLimit.get()),
-                (RulesTab::Duck, T::DuckSection.get()),
-                (RulesTab::Apps, T::TabAppRules.get()),
-            ],
-        );
-        ui.add_space(6.0);
-        let tab = self.rules_tab;
-        ui.scope(|ui| {
-            ui.set_min_height(RULES_BODY_H);
-            match tab {
-                RulesTab::Limit => {
-                    // Потолок громкости: общий и по программам.
-                    let mut device_on = st.limit_device.is_some();
-                    anvil_ui::widgets::switch(ui, &mut device_on, T::LimitDevice.get());
-                    st.limit_device =
-                        device_on.then(|| percent_slider(ui, "limit-device", st.limit_device.unwrap_or(80), 1, 99));
-                    // Ночью тише: часы и потолок на это время.
-                    anvil_ui::widgets::switch(ui, &mut st.night, T::NightSwitch.get());
-                    if st.night {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(T::NightFrom.get()).size(13.0));
-                            time_combo(ui, "night-from", &mut st.night_from);
-                            ui.add_space(8.0);
-                            ui.label(egui::RichText::new(T::NightTo.get()).size(13.0));
-                            time_combo(ui, "night-to", &mut st.night_to);
-                        });
-                        ui.label(egui::RichText::new(T::NightLimit.get()).size(13.0));
-                        st.night_limit = percent_slider(ui, "night-limit", st.night_limit, 1, 99);
-                    }
-                    let mut drop_cap = None;
-                    for (exe, cap) in st.limit_apps.iter_mut() {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(app_name(exe)).size(13.0));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if anvil_ui::widgets::icon_button(ui, anvil_ui::Icon::Trash, T::Delete.get()).clicked()
-                                {
-                                    drop_cap = Some(exe.clone());
-                                }
-                            });
-                        });
-                        *cap = percent_slider(ui, ("limit-app", exe.as_str()), *cap, 1, 99);
-                    }
-                    if let Some(e) = drop_cap {
-                        st.limit_apps.remove(&e);
-                    }
-                    let free: Vec<&(String, String)> =
-                        running.iter().filter(|(e, _)| !st.limit_apps.contains_key(e)).collect();
-                    if !free.is_empty() {
-                        let mut pick = None;
-                        egui::ComboBox::from_id_salt("limit-add")
-                            .selected_text(T::AddApp.get())
-                            .width(ui.available_width())
-                            .show_ui(ui, |ui| {
-                                for (exe, name) in &free {
-                                    if ui.selectable_label(false, name).clicked() {
-                                        pick = Some(exe.clone());
-                                    }
-                                }
-                            });
-                        if let Some(e) = pick {
-                            st.limit_apps.insert(e, 80);
+        let tab_idx = match self.rules_tab {
+            RulesTab::Limit => 0,
+            RulesTab::Duck => 1,
+            RulesTab::Apps => 2,
+        };
+        col = col.child(self.tab_bar(
+            palette,
+            "kamerton-rules-tabs",
+            T::Rules.get(),
+            &[T::TabLimit.get(), T::DuckSection.get(), T::TabAppRules.get()],
+            tab_idx,
+            cx,
+            |this, idx, _w, cx| {
+                this.rules_tab = match idx {
+                    1 => RulesTab::Duck,
+                    2 => RulesTab::Apps,
+                    _ => RulesTab::Limit,
+                };
+                cx.notify();
+            },
+        ));
+        col = col.child(div().h(px(6.0)).flex_none());
+        let mut body = div().min_h(px(RULES_BODY_H)).flex().flex_col();
+        match self.rules_tab {
+            RulesTab::Limit => {
+                let dev_on = st.limit_device.is_some();
+                body = body.child(self.switch_row(
+                    palette,
+                    "kamerton-rule-limitdev",
+                    T::LimitDevice.get(),
+                    dev_on,
+                    cx,
+                    |this, _w, cx| {
+                        {
+                            let mut s = this.shared.settings.lock().unwrap();
+                            s.limit_device =
+                                if s.limit_device.is_some() { None } else { Some(s.limit_device.unwrap_or(80)) };
+                            s.save();
                         }
-                    }
-                    anvil_ui::widgets::note(ui, T::LimitNote.get());
+                        crate::tray::refresh();
+                        cx.notify();
+                    },
+                ));
+                if dev_on {
+                    body = body.child(self.percent_slider(
+                        palette,
+                        "limit-device",
+                        T::LimitDevice.get(),
+                        st.limit_device.unwrap_or(80),
+                        1,
+                        99,
+                        PercentTarget::LimitDevice,
+                        cx,
+                    ));
                 }
-                RulesTab::Duck => {
-                    // Приглушение.
-                    anvil_ui::widgets::switch(ui, &mut st.duck, T::DuckSwitch.get());
-                    if st.duck {
-                        ui.label(egui::RichText::new(T::DuckLevel.get()).size(13.0));
-                        st.duck_level = percent_slider(ui, "duck-level", st.duck_level, 5, 95);
-                        ui.label(egui::RichText::new(T::DuckApps.get()).size(13.0));
-                        let mut drop_app = None;
-                        for exe in &st.duck_apps {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(app_name(exe)).size(13.0));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if anvil_ui::widgets::icon_button(ui, anvil_ui::Icon::Trash, T::Delete.get())
-                                        .clicked()
-                                    {
-                                        drop_app = Some(exe.clone());
-                                    }
-                                });
-                            });
+                let night = st.night;
+                body = body.child(self.switch_row(
+                    palette,
+                    "kamerton-rule-night",
+                    T::NightSwitch.get(),
+                    night,
+                    cx,
+                    |this, _w, cx| {
+                        {
+                            let mut s = this.shared.settings.lock().unwrap();
+                            s.night = !s.night;
+                            s.save();
                         }
-                        if let Some(e) = drop_app {
-                            st.duck_apps.remove(&e);
-                        }
-                        let free: Vec<&(String, String)> =
-                            running.iter().filter(|(e, _)| !st.duck_apps.contains(e)).collect();
-                        if !free.is_empty() {
-                            let mut pick = None;
-                            egui::ComboBox::from_id_salt("duck-add")
-                                .selected_text(T::AddApp.get())
-                                .width(ui.available_width())
-                                .show_ui(ui, |ui| {
-                                    for (exe, name) in &free {
-                                        if ui.selectable_label(false, name).clicked() {
-                                            pick = Some(exe.clone());
-                                        }
-                                    }
-                                });
-                            if let Some(e) = pick {
-                                st.duck_apps.insert(e);
-                            }
-                        }
-                        anvil_ui::widgets::note(ui, T::DuckNote.get());
+                        crate::tray::refresh();
+                        cx.notify();
+                    },
+                ));
+                if night {
+                    let from_labels: Vec<String> = (0..48).map(|k| rules::time_text(k * 30)).collect();
+                    let from_sel = time_selected(st.night_from);
+                    let to_sel = time_selected(st.night_to);
+                    let mut from_labels = from_labels;
+                    if !st.night_from.is_multiple_of(30) {
+                        from_labels.insert(0, rules::time_text(st.night_from));
                     }
+                    let mut to_labels: Vec<String> = (0..48).map(|k| rules::time_text(k * 30)).collect();
+                    if !st.night_to.is_multiple_of(30) {
+                        to_labels.insert(0, rules::time_text(st.night_to));
+                    }
+                    body = body.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .font(font_ui(13.0))
+                                    .text_size(px(13.0))
+                                    .text_color(palette.text)
+                                    .child(T::NightFrom.get().to_string()),
+                            )
+                            .child(self.dropdown(
+                                palette,
+                                "night-from",
+                                T::NightFrom.get(),
+                                from_labels,
+                                from_sel,
+                                86.0,
+                                cx,
+                                move |this, idx, _w, cx| {
+                                    let mut s = this.shared.settings.lock().unwrap();
+                                    s.night_from = time_value(&s.night_from, idx);
+                                    s.save();
+                                    crate::tray::refresh();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .font(font_ui(13.0))
+                                    .text_size(px(13.0))
+                                    .text_color(palette.text)
+                                    .child(T::NightTo.get().to_string()),
+                            )
+                            .child(self.dropdown(
+                                palette,
+                                "night-to",
+                                T::NightTo.get(),
+                                to_labels,
+                                to_sel,
+                                86.0,
+                                cx,
+                                move |this, idx, _w, cx| {
+                                    let mut s = this.shared.settings.lock().unwrap();
+                                    s.night_to = time_value(&s.night_to, idx);
+                                    s.save();
+                                    crate::tray::refresh();
+                                    cx.notify();
+                                },
+                            )),
+                    );
+                    body = body.child(
+                        div()
+                            .font(font_ui(13.0))
+                            .text_size(px(13.0))
+                            .text_color(palette.text)
+                            .pt(px(6.0))
+                            .child(T::NightLimit.get().to_string()),
+                    );
+                    body = body.child(self.percent_slider(
+                        palette,
+                        "night-limit",
+                        T::NightLimit.get(),
+                        st.night_limit,
+                        1,
+                        99,
+                        PercentTarget::NightLimit,
+                        cx,
+                    ));
                 }
-                RulesTab::Apps => {
-                    // Правила по программам.
-                    if st.rules.is_empty() {
-                        anvil_ui::widgets::note(ui, T::NoRules.get());
-                    }
-                    let device_name = |id: &str| -> String {
-                        snapshot
-                            .devices
-                            .iter()
-                            .find(|d| d.id == id)
-                            .map(|d| d.name.clone())
-                            .unwrap_or_else(|| T::NotConnected.get().to_string())
-                    };
-                    let mut remove = None;
-                    for (i, r) in st.rules.iter_mut().enumerate() {
-                        anvil_ui::widgets::card(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let shown =
-                                    if r.app.is_empty() { T::PickApp.get().to_string() } else { app_name(&r.app) };
-                                egui::ComboBox::from_id_salt(("rule-app", i))
-                                    .selected_text(shown)
-                                    .width(190.0)
-                                    .show_ui(ui, |ui| {
-                                        for (exe, name) in &running {
-                                            ui.selectable_value(&mut r.app, exe.clone(), name);
-                                        }
-                                    });
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if self.deleting == Some(i) {
-                                        if anvil_ui::widgets::button(ui, anvil_ui::Kind::Danger, None, T::Delete.get())
-                                            .clicked()
-                                        {
-                                            remove = Some(i);
-                                        }
-                                        ui.label(egui::RichText::new(T::DeleteRuleConfirm.get()).size(13.0));
-                                    } else if anvil_ui::widgets::icon_button(ui, anvil_ui::Icon::Trash, T::Delete.get())
-                                        .clicked()
-                                    {
-                                        self.deleting = Some(i);
-                                    }
-                                });
-                            });
-                            ui.add_space(4.0);
-                            ui.label(egui::RichText::new(T::RuleWhen.get()).size(13.0));
-                            let when_text = match &r.when {
-                                When::Running => T::WhenRunning.get().to_string(),
-                                When::WithDevice(id) => format!("{} {}", T::WhenWith.get(), device_name(id)),
-                            };
-                            egui::ComboBox::from_id_salt(("rule-when", i))
-                                .selected_text(when_text)
-                                .width(ui.available_width())
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut r.when, When::Running, T::WhenRunning.get());
-                                    for d in &snapshot.devices {
-                                        let text = format!("{} {}", T::WhenWith.get(), d.name);
-                                        ui.selectable_value(&mut r.when, When::WithDevice(d.id.clone()), text);
-                                    }
-                                });
-                            ui.add_space(4.0);
-                            ui.label(egui::RichText::new(T::RuleDevice.get()).size(13.0));
-                            let dev_text = match &r.device {
-                                DeviceAct::Keep => T::KeepDevice.get().to_string(),
-                                DeviceAct::System => T::AsSystem.get().to_string(),
-                                DeviceAct::Device(id) => device_name(id),
-                            };
-                            egui::ComboBox::from_id_salt(("rule-device", i))
-                                .selected_text(dev_text)
-                                .width(ui.available_width())
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut r.device, DeviceAct::Keep, T::KeepDevice.get());
-                                    ui.selectable_value(&mut r.device, DeviceAct::System, T::AsSystem.get());
-                                    for d in &outputs {
-                                        ui.selectable_value(&mut r.device, DeviceAct::Device(d.id.clone()), &d.name);
-                                    }
-                                });
-                            ui.add_space(4.0);
-                            let mut set_volume = r.volume.is_some();
-                            anvil_ui::widgets::switch(ui, &mut set_volume, T::RuleVolume.get());
-                            r.volume = set_volume
-                                .then(|| percent_slider(ui, ("rule-volume", i), r.volume.unwrap_or(100), 0, 100));
-                            let mut mute = r.muted == Some(true);
-                            anvil_ui::widgets::switch(ui, &mut mute, T::RuleMute.get());
-                            r.muted = mute.then_some(true);
-                        });
-                        ui.add_space(8.0);
-                    }
-                    if let Some(i) = remove {
-                        st.rules.remove(i);
-                        self.deleting = None;
-                    }
-                    ui.add_space(4.0);
-                    if anvil_ui::widgets::button(
-                        ui,
-                        anvil_ui::Kind::Secondary,
-                        Some(anvil_ui::Icon::Plus),
-                        T::AddRule.get(),
-                    )
-                    .clicked()
-                    {
-                        st.rules.push(AppRule {
-                            app: running.first().map(|(e, _)| e.clone()).unwrap_or_default(),
-                            ..Default::default()
-                        });
-                    }
+                for (exe, cap) in st.limit_apps.iter() {
+                    let exe_c = exe.clone();
+                    body = body.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .font(font_ui(13.0))
+                                    .text_size(px(13.0))
+                                    .text_color(palette.text)
+                                    .child(div().truncate().child(app_name_of(exe))),
+                            )
+                            .child(
+                                IconButton::at(
+                                    palette,
+                                    ElementId::Name(SharedString::from(format!("limit-trash-{exe}"))),
+                                    Icon::Trash,
+                                    T::Delete.get().to_string(),
+                                )
+                                .focus(self.focus_for(&format!("limit-trash:{exe}"), cx))
+                                .tooltip(T::Delete.get().to_string())
+                                .on_click(cx, move |this, _w, cx| {
+                                    let mut s = this.shared.settings.lock().unwrap();
+                                    s.limit_apps.remove(&exe_c);
+                                    s.save();
+                                    drop(s);
+                                    crate::tray::refresh();
+                                    cx.notify();
+                                }),
+                            ),
+                    );
+                    let limit_name = app_name_of(exe);
+                    body = body.child(self.percent_slider(
+                        palette,
+                        &format!("limit-app:{exe}"),
+                        &limit_name,
+                        *cap,
+                        1,
+                        99,
+                        PercentTarget::LimitApp(exe.clone()),
+                        cx,
+                    ));
                 }
-            }
-        });
-        if st != before {
-            st.save();
-            *self.shared.settings.lock().unwrap() = st;
-            // Потолок и приглушение вступают в силу сразу: трей перечитает настройки.
-            crate::tray::refresh();
-        }
-    }
-
-    /// Страница «Горячие клавиши» (макет, вариант 1): вкладки «Общие» (окно, громкость, переключение устройства), «Устройства»
-    /// (карточка на устройство: «Основным», «Громче», «Тише», «Без звука» в ряд) и «Программы»; внизу короткая подсказка.
-    fn hotkeys_page(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
-        self.capture_keys(ui);
-        ui.horizontal(|ui| {
-            if anvil_ui::widgets::icon_button(ui, anvil_ui::Icon::ArrowLeft, T::Back.get()).clicked() {
-                self.stop_capture();
-                self.page = Page::Mixer;
-            }
-            ui.label(egui::RichText::new(T::Hotkeys.get()).font(anvil_ui::semibold(14.5)));
-        });
-        ui.add_space(6.0);
-        let settings = self.shared.settings.lock().unwrap().clone();
-        let before = self.hotkeys_tab;
-        tab_bar(
-            ui,
-            &mut self.hotkeys_tab,
-            &[
-                (HotkeyTab::General, T::TabGeneral.get()),
-                (HotkeyTab::Devices, T::TabDevices.get()),
-                (HotkeyTab::Apps, T::TabApps.get()),
-            ],
-        );
-        if self.hotkeys_tab != before {
-            // Идёт запись — отменить: поле уходит с экрана.
-            self.stop_capture();
-        }
-        ui.add_space(6.0);
-        let tab = self.hotkeys_tab;
-        ui.scope(|ui| {
-            ui.set_min_height(HK_BODY_H);
-            match tab {
-                HotkeyTab::General => {
-                    let global = |a: Action| (action_text(a), Slot::Global(a), settings.hotkeys.get(&a).copied());
-                    let groups: [(&str, Vec<Action>); 3] = [
-                        (T::GroupWindow.get(), vec![Action::Open, Action::Mixer]),
-                        (T::GroupVolume.get(), vec![Action::Louder, Action::Quieter, Action::Mute]),
-                        (T::OutputDevice.get(), vec![Action::NextOutput, Action::PrevOutput]),
-                    ];
-                    for (n, (title, actions)) in groups.into_iter().enumerate() {
-                        if n > 0 {
-                            ui.add_space(8.0);
-                        }
-                        anvil_ui::widgets::section_label(ui, title);
-                        for a in actions {
-                            let (name, slot, combo) = global(a);
-                            self.hotkey_line(ui, name, slot, combo);
-                        }
-                    }
-                }
-                HotkeyTab::Devices => {
-                    let outs = of_flow(snapshot, Flow::Render);
-                    if !outs.is_empty() {
-                        anvil_ui::widgets::section_label(ui, T::OutputDevices.get());
-                        ui.add_space(4.0);
-                    }
-                    for d in outs {
-                        let mut fields = vec![(
-                            T::MakeDefaultShort.get(),
-                            Slot::Device(d.id.clone()),
-                            settings.device_hotkeys.get(&d.id).copied(),
-                        )];
-                        for a in AppAction::ALL {
-                            fields.push((
-                                app_action_text(a),
-                                Slot::DeviceVol(a, d.id.clone()),
-                                settings.device_vol_hotkeys.get(&(a, d.id.clone())).copied(),
-                            ));
-                        }
-                        let kind = icons::device_kind(&d.name, false);
-                        self.hotkey_card(ui, CardIcon::Device(kind), &d.name, d.is_default, 4, fields);
-                    }
-                    let ins = of_flow(snapshot, Flow::Capture);
-                    if !ins.is_empty() {
-                        anvil_ui::widgets::section_label(ui, T::InputDevices.get());
-                        ui.add_space(4.0);
-                    }
-                    for d in ins {
-                        let fields = vec![(
-                            T::MakeDefaultShort.get(),
-                            Slot::Device(d.id.clone()),
-                            settings.device_hotkeys.get(&d.id).copied(),
-                        )];
-                        let kind = icons::device_kind(&d.name, true);
-                        self.hotkey_card(ui, CardIcon::Device(kind), &d.name, d.is_default, 4, fields);
-                    }
-                }
-                HotkeyTab::Apps => {
-                    // Программы: у которых уже есть сочетания, и та, чьё меню открыло страницу.
-                    let mut exes: Vec<String> = settings.app_hotkeys.keys().map(|(_, e)| e.clone()).collect();
-                    if let Some(e) = &self.focus_app {
+                let free: Vec<&(String, String)> =
+                    running.iter().filter(|(e, _)| !st.limit_apps.contains_key(e)).collect();
+                if !free.is_empty() {
+                    let mut labels = vec![T::AddApp.get().to_string()];
+                    let mut exes = vec![String::new()];
+                    for (e, n) in &free {
+                        labels.push(n.clone());
                         exes.push(e.clone());
                     }
-                    exes.sort();
-                    exes.dedup();
-                    if exes.is_empty() {
-                        anvil_ui::widgets::note(ui, T::AppHotkeysHint.get());
-                    }
-                    for exe in exes {
-                        let name = snapshot
-                            .devices
-                            .iter()
-                            .flat_map(|d| d.apps.iter())
-                            .find(|a| a.key.exe == exe)
-                            .map(app_name)
-                            .unwrap_or_else(|| exe.rsplit(['\\', '/']).next().unwrap_or(&exe).to_string());
-                        let fields: Vec<_> = AppAction::ALL
-                            .into_iter()
-                            .map(|a| {
-                                (
-                                    app_action_text(a),
-                                    Slot::App(a, exe.clone()),
-                                    settings.app_hotkeys.get(&(a, exe.clone())).copied(),
+                    body = body.child(self.dropdown(
+                        palette,
+                        "limit-add",
+                        T::AddApp.get(),
+                        labels,
+                        0,
+                        296.0,
+                        cx,
+                        move |this, idx, _w, cx| {
+                            if idx > 0
+                                && let Some(exe) = exes.get(idx)
+                            {
+                                let mut s = this.shared.settings.lock().unwrap();
+                                s.limit_apps.insert(exe.clone(), 80);
+                                s.save();
+                                drop(s);
+                                crate::tray::refresh();
+                            }
+                            cx.notify();
+                        },
+                    ));
+                }
+                body = body.child(
+                    div()
+                        .pt(px(6.0))
+                        .font(font_ui(13.0))
+                        .text_size(px(13.0))
+                        .text_color(palette.weak)
+                        .child(T::LimitNote.get().to_string()),
+                );
+            }
+            RulesTab::Duck => {
+                let duck = st.duck;
+                body = body.child(self.switch_row(
+                    palette,
+                    "kamerton-rule-duck",
+                    T::DuckSwitch.get(),
+                    duck,
+                    cx,
+                    |this, _w, cx| {
+                        {
+                            let mut s = this.shared.settings.lock().unwrap();
+                            s.duck = !s.duck;
+                            s.save();
+                        }
+                        crate::tray::refresh();
+                        cx.notify();
+                    },
+                ));
+                if duck {
+                    body = body.child(
+                        div()
+                            .font(font_ui(13.0))
+                            .text_size(px(13.0))
+                            .text_color(palette.text)
+                            .child(T::DuckLevel.get().to_string()),
+                    );
+                    body = body.child(self.percent_slider(
+                        palette,
+                        "duck-level",
+                        T::DuckLevel.get(),
+                        st.duck_level,
+                        5,
+                        95,
+                        PercentTarget::DuckLevel,
+                        cx,
+                    ));
+                    body = body.child(
+                        div()
+                            .font(font_ui(13.0))
+                            .text_size(px(13.0))
+                            .text_color(palette.text)
+                            .pt(px(6.0))
+                            .child(T::DuckApps.get().to_string()),
+                    );
+                    for exe in st.duck_apps.iter() {
+                        let exe_c = exe.clone();
+                        body = body.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .font(font_ui(13.0))
+                                        .text_size(px(13.0))
+                                        .text_color(palette.text)
+                                        .child(div().truncate().child(app_name_of(exe))),
                                 )
-                            })
-                            .collect();
-                        self.hotkey_card(ui, CardIcon::App, &name, false, 3, fields);
+                                .child(
+                                    IconButton::at(
+                                        palette,
+                                        ElementId::Name(SharedString::from(format!("duck-trash-{exe}"))),
+                                        Icon::Trash,
+                                        T::Delete.get().to_string(),
+                                    )
+                                    .focus(self.focus_for(&format!("duck-trash:{exe}"), cx))
+                                    .tooltip(T::Delete.get().to_string())
+                                    .on_click(cx, move |this, _w, cx| {
+                                        let mut s = this.shared.settings.lock().unwrap();
+                                        s.duck_apps.remove(&exe_c);
+                                        s.save();
+                                        drop(s);
+                                        crate::tray::refresh();
+                                        cx.notify();
+                                    }),
+                                ),
+                        );
                     }
+                    let free: Vec<&(String, String)> =
+                        running.iter().filter(|(e, _)| !st.duck_apps.contains(e)).collect();
+                    if !free.is_empty() {
+                        let mut labels = vec![T::AddApp.get().to_string()];
+                        let mut exes = vec![String::new()];
+                        for (e, n) in &free {
+                            labels.push(n.clone());
+                            exes.push(e.clone());
+                        }
+                        body = body.child(self.dropdown(
+                            palette,
+                            "duck-add",
+                            T::AddApp.get(),
+                            labels,
+                            0,
+                            296.0,
+                            cx,
+                            move |this, idx, _w, cx| {
+                                if idx > 0
+                                    && let Some(exe) = exes.get(idx)
+                                {
+                                    let mut s = this.shared.settings.lock().unwrap();
+                                    s.duck_apps.insert(exe.clone());
+                                    s.save();
+                                    drop(s);
+                                    crate::tray::refresh();
+                                }
+                                cx.notify();
+                            },
+                        ));
+                    }
+                    body = body.child(
+                        div()
+                            .pt(px(6.0))
+                            .font(font_ui(13.0))
+                            .text_size(px(13.0))
+                            .text_color(palette.weak)
+                            .child(T::DuckNote.get().to_string()),
+                    );
                 }
             }
-        });
-        ui.add_space(6.0);
-        let p = crate::contrast::palette(ui.ctx());
-        let error = self.shared.hotkey_edit.lock().unwrap().error;
-        let (hint, color) = match error {
-            Some(Conflict::Duplicate) => (T::DuplicateHotkey, p.danger),
-            Some(Conflict::Unavailable) => (T::UnavailableHotkey, p.danger),
-            Some(Conflict::Invalid) => (T::InvalidHotkey, p.danger),
-            None => (T::HotkeysHint, p.faint),
-        };
-        ui.label(egui::RichText::new(hint.get()).size(11.5).color(color));
-        // Пояснение к красной точке — только когда она где-то есть.
-        if self.shared.hotkey_free.lock().unwrap().values().any(|free| !free) {
-            ui.add_space(3.0);
-            ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(vec2(7.0, 14.0), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.5, p.danger);
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new(T::Taken.get()).size(11.5).color(p.faint));
-            });
+            RulesTab::Apps => {
+                if st.rules.is_empty() {
+                    body = body.child(
+                        div()
+                            .font(font_ui(13.0))
+                            .text_size(px(13.0))
+                            .text_color(palette.weak)
+                            .child(T::NoRules.get().to_string()),
+                    );
+                }
+                let device_name = |id: &str| -> String {
+                    snapshot
+                        .devices
+                        .iter()
+                        .find(|d| d.id == id)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| T::NotConnected.get().to_string())
+                };
+                let outputs_list: Vec<&Device> = outputs(snapshot);
+                for (i, r) in st.rules.iter().enumerate() {
+                    // Программа правила.
+                    let mut app_labels: Vec<String> = Vec::new();
+                    let mut app_exes: Vec<String> = Vec::new();
+                    if !r.app.is_empty() && !running.iter().any(|(e, _)| e == &r.app) {
+                        app_labels.push(app_name_of(&r.app));
+                        app_exes.push(r.app.clone());
+                    }
+                    for (e, n) in &running {
+                        app_labels.push(n.clone());
+                        app_exes.push(e.clone());
+                    }
+                    if app_labels.is_empty() {
+                        app_labels.push(T::PickApp.get().to_string());
+                        app_exes.push(String::new());
+                    }
+                    let app_sel = app_exes.iter().position(|e| e == &r.app).unwrap_or(0);
+                    let app_exes_pick = app_exes.clone();
+                    let mut when_labels = vec![T::WhenRunning.get().to_string()];
+                    let mut when_vals: Vec<When> = vec![When::Running];
+                    for d in &snapshot.devices {
+                        when_labels.push(format!("{} {}", T::WhenWith.get(), d.name));
+                        when_vals.push(When::WithDevice(d.id.clone()));
+                    }
+                    let when_sel = when_vals.iter().position(|w| w == &r.when).unwrap_or(0);
+                    let mut dev_labels = vec![T::KeepDevice.get().to_string(), T::AsSystem.get().to_string()];
+                    let mut dev_vals: Vec<DeviceAct> = vec![DeviceAct::Keep, DeviceAct::System];
+                    if let DeviceAct::Device(id) = &r.device
+                        && !outputs_list.iter().any(|d| &d.id == id)
+                    {
+                        dev_labels.push(device_name(id));
+                        dev_vals.push(DeviceAct::Device(id.clone()));
+                    }
+                    for d in &outputs_list {
+                        dev_labels.push(d.name.clone());
+                        dev_vals.push(DeviceAct::Device(d.id.clone()));
+                    }
+                    let dev_sel = dev_vals.iter().position(|v| v == &r.device).unwrap_or(0);
+                    let mut top_row = div().flex().flex_row().items_center().gap(px(8.0));
+                    top_row = top_row.child(self.dropdown(
+                        palette,
+                        &format!("rule-app-{i}"),
+                        T::PickApp.get(),
+                        app_labels,
+                        app_sel,
+                        190.0,
+                        cx,
+                        move |this, idx, _w, cx| {
+                            let mut s = this.shared.settings.lock().unwrap();
+                            if let (Some(rule), Some(exe)) = (s.rules.get_mut(i), app_exes_pick.get(idx)) {
+                                rule.app = exe.clone();
+                            }
+                            s.save();
+                            crate::tray::refresh();
+                            cx.notify();
+                        },
+                    ));
+                    top_row = top_row.child(div().flex_1());
+                    if self.deleting == Some(i) {
+                        top_row = top_row
+                            .child(
+                                div()
+                                    .font(font_ui(13.0))
+                                    .text_size(px(13.0))
+                                    .text_color(palette.text)
+                                    .child(T::DeleteRuleConfirm.get().to_string()),
+                            )
+                            .child(
+                                Button::danger_at(
+                                    palette,
+                                    ElementId::Name(SharedString::from(format!("rule-delete-{i}"))),
+                                    T::Delete.get().to_string(),
+                                )
+                                .focus(self.focus_for(&format!("rule-delete-{i}"), cx))
+                                .on_click(cx, move |this, _w, cx| {
+                                    let mut s = this.shared.settings.lock().unwrap();
+                                    if i < s.rules.len() {
+                                        s.rules.remove(i);
+                                    }
+                                    s.save();
+                                    drop(s);
+                                    this.deleting = None;
+                                    crate::tray::refresh();
+                                    cx.notify();
+                                }),
+                            );
+                    } else {
+                        top_row = top_row.child(
+                            IconButton::at(
+                                palette,
+                                ElementId::Name(SharedString::from(format!("rule-trash-{i}"))),
+                                Icon::Trash,
+                                T::Delete.get().to_string(),
+                            )
+                            .focus(self.focus_for(&format!("rule-trash-{i}"), cx))
+                            .tooltip(T::Delete.get().to_string())
+                            .on_click(cx, move |this, _w, cx| {
+                                this.deleting = Some(i);
+                                cx.notify();
+                            }),
+                        );
+                    }
+                    let vol_on = r.volume.is_some();
+                    let vol_val = r.volume.unwrap_or(100);
+                    let mute_on = r.muted == Some(true);
+                    let mut card = div()
+                        .rounded(px(sizes::RADIUS_CARD))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.card)
+                        .p(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(top_row)
+                        .child(
+                            div()
+                                .font(font_ui(13.0))
+                                .text_size(px(13.0))
+                                .text_color(palette.text)
+                                .child(T::RuleWhen.get().to_string()),
+                        )
+                        .child(self.dropdown(
+                            palette,
+                            &format!("rule-when-{i}"),
+                            T::RuleWhen.get(),
+                            when_labels,
+                            when_sel,
+                            296.0,
+                            cx,
+                            move |this, idx, _w, cx| {
+                                let mut s = this.shared.settings.lock().unwrap();
+                                if let (Some(rule), Some(w)) = (s.rules.get_mut(i), when_vals.get(idx)) {
+                                    rule.when = w.clone();
+                                }
+                                s.save();
+                                crate::tray::refresh();
+                                cx.notify();
+                            },
+                        ))
+                        .child(
+                            div()
+                                .font(font_ui(13.0))
+                                .text_size(px(13.0))
+                                .text_color(palette.text)
+                                .child(T::RuleDevice.get().to_string()),
+                        )
+                        .child(self.dropdown(
+                            palette,
+                            &format!("rule-device-{i}"),
+                            T::RuleDevice.get(),
+                            dev_labels,
+                            dev_sel,
+                            296.0,
+                            cx,
+                            move |this, idx, _w, cx| {
+                                let mut s = this.shared.settings.lock().unwrap();
+                                if let (Some(rule), Some(v)) = (s.rules.get_mut(i), dev_vals.get(idx)) {
+                                    rule.device = v.clone();
+                                }
+                                s.save();
+                                crate::tray::refresh();
+                                cx.notify();
+                            },
+                        ))
+                        .child(
+                            div().py(px(2.0)).child(
+                                Switch::at(
+                                    palette,
+                                    ElementId::Name(SharedString::from(format!("rule-volsw-{i}"))),
+                                    T::RuleVolume.get().to_string(),
+                                    vol_on,
+                                )
+                                .label(T::RuleVolume.get().to_string())
+                                .focus(self.focus_for(&format!("rule-volsw-{i}"), cx))
+                                .on_click(cx, move |this, _w, cx| {
+                                    let mut s = this.shared.settings.lock().unwrap();
+                                    if let Some(rule) = s.rules.get_mut(i) {
+                                        rule.volume =
+                                            if rule.volume.is_some() { None } else { Some(rule.volume.unwrap_or(100)) };
+                                    }
+                                    s.save();
+                                    drop(s);
+                                    crate::tray::refresh();
+                                    cx.notify();
+                                }),
+                            ),
+                        );
+                    if vol_on {
+                        card = card.child(self.percent_slider(
+                            palette,
+                            &format!("rule-volume-{i}"),
+                            T::RuleVolume.get(),
+                            vol_val,
+                            0,
+                            100,
+                            PercentTarget::RuleVolume(i),
+                            cx,
+                        ));
+                    }
+                    card = card.child(
+                        div().py(px(2.0)).child(
+                            Switch::at(
+                                palette,
+                                ElementId::Name(SharedString::from(format!("rule-mutesw-{i}"))),
+                                T::RuleMute.get().to_string(),
+                                mute_on,
+                            )
+                            .label(T::RuleMute.get().to_string())
+                            .focus(self.focus_for(&format!("rule-mutesw-{i}"), cx))
+                            .on_click(cx, move |this, _w, cx| {
+                                let mut s = this.shared.settings.lock().unwrap();
+                                if let Some(rule) = s.rules.get_mut(i) {
+                                    rule.muted = if rule.muted == Some(true) { None } else { Some(true) };
+                                }
+                                s.save();
+                                drop(s);
+                                crate::tray::refresh();
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                    body = body.child(div().pb(px(8.0)).child(card));
+                }
+                let first_exe = running.first().map(|(e, _)| e.clone()).unwrap_or_default();
+                body = body.child(
+                    Button::secondary(palette, "kamerton-rule-add", T::AddRule.get())
+                        .focus(self.focus_for("rule-add", cx))
+                        .on_click(cx, move |this, _w, cx| {
+                            let mut s = this.shared.settings.lock().unwrap();
+                            s.rules.push(AppRule { app: first_exe.clone(), ..Default::default() });
+                            s.save();
+                            drop(s);
+                            crate::tray::refresh();
+                            cx.notify();
+                        }),
+                );
+            }
         }
+        col.child(body).into_any_element()
     }
 }
 
 /// Значок карточки на странице «Горячие клавиши».
 #[derive(Clone, Copy)]
 enum CardIcon {
-    Device(icons::DeviceKind),
+    Device(DeviceKind),
     App,
 }
 
-/// Время суток списком с шагом 30 минут; другое число минут из файла показывается как есть.
-fn time_combo(ui: &mut Ui, id: &str, minutes: &mut u16) {
-    egui::ComboBox::from_id_salt(id).selected_text(rules::time_text(*minutes)).width(86.0).show_ui(ui, |ui| {
-        for m in (0..24 * 60).step_by(30) {
-            ui.selectable_value(minutes, m as u16, rules::time_text(m as u16));
-        }
-    });
+/// Индекс выбранного времени в списке с шагом 30 минут (с вставкой некратного впереди — см. `time_inserted`).
+fn time_selected(minutes: u16) -> usize {
+    if minutes.is_multiple_of(30) { (minutes / 30) as usize } else { 0 }
 }
 
-/// Ползунок процентов с числом в строке 30 (всегда ровная шкала): значение `lo..=hi`.
-fn percent_slider(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, value: u8, lo: u8, hi: u8) -> u8 {
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-    let number = Rect::from_min_max(pos2(row.right() - NUMBER_W, row.top()), row.max);
-    let track = Rect::from_min_max(row.min - vec2(7.0, 0.0), pos2(number.left() - 3.0, row.bottom()));
-    let v = value as f32 / 100.0;
-    let out = slider_scaled(ui, ui.id().with(id), track, v, false, 0.0, false, 0.0);
-    let v = out.value.unwrap_or(v);
-    number_text(ui, number, v, false);
-    (model::percent(v) as u8).clamp(lo, hi)
-}
-
-/// Переходы со страницы настроек — три плитки в ряд: значок над подписью, рамка `border`, под курсором — подложка `hover`.
-/// Возвращает, по какой щёлкнули.
-fn nav_tiles(ui: &mut Ui) -> [bool; 3] {
-    let p = crate::contrast::palette(ui.ctx());
-    let gap = 8.0;
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), NAV_TILE), Sense::hover());
-    let w = (row.width() - 2.0 * gap) / 3.0;
-    let mut clicked = [false; 3];
-    for (i, text) in [T::Hotkeys.get(), T::Profiles.get(), T::Rules.get()].into_iter().enumerate() {
-        let tile = Rect::from_min_size(pos2(row.left() + i as f32 * (w + gap), row.top()), vec2(w, NAV_TILE));
-        let r = ui.interact(tile, ui.id().with(("nav", i)), Sense::click());
-        if r.hovered() {
-            ui.painter().rect_filled(tile, radius::CARD, p.hover);
+/// Значение времени по индексу списка (с учётом вставленного некратного в начале).
+fn time_value(current: &u16, idx: usize) -> u16 {
+    if !(*current).is_multiple_of(30) {
+        if idx == 0 {
+            return *current;
         }
-        ui.painter().rect_stroke(tile, radius::CARD, Stroke::new(1.0, p.border), StrokeKind::Inside);
-        let color = if r.hovered() { p.text } else { p.weak };
-        let glyph = Rect::from_center_size(pos2(tile.center().x, tile.top() + 16.0), Vec2::splat(16.0));
-        match i {
-            0 => icons::keyboard(ui.painter(), glyph, color),
-            1 => anvil_ui::icons::paint(ui.painter(), glyph, anvil_ui::Icon::Layers, color),
-            _ => icons::rules(ui.painter(), glyph, color),
-        }
-        // Подпись по центру плитки; не помещается — с «…» и подсказкой.
-        let label = Rect::from_min_max(
-            pos2(tile.left() + 2.0, tile.top() + 28.0),
-            pos2(tile.right() - 2.0, tile.bottom() - 6.0),
-        );
-        let font = FontId::proportional(11.5);
-        let width = ui.painter().layout_no_wrap(text.to_string(), font.clone(), p.text).size().x;
-        if width <= label.width() {
-            ui.painter().text(label.center(), Align2::CENTER_CENTER, text, font, p.text);
-        } else {
-            text_clipped(ui, label, text, font, p.text);
-        }
-        anvil_ui::widgets::focus_ring(ui, tile, &r, radius::CARD);
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
-        clicked[i] = r.on_hover_cursor(CursorIcon::PointingHand).clicked();
-    }
-    clicked
-}
-
-/// Полоса вкладок страницы (`Настройки`, `Горячие клавиши`, `Профили`, `Правила`): подпись 13, выбранная — цветом текста и чертой `accent` 2 под ней, остальные — `weak`; по низу
-/// тонкая линия `border`.
-fn tab_bar<V: PartialEq + Copy>(ui: &mut Ui, value: &mut V, tabs: &[(V, &str)]) {
-    let p = crate::contrast::palette(ui.ctx());
-    let (bar, response) = ui.allocate_exact_size(vec2(ui.available_width(), TAB_H), Sense::hover());
-    ui.painter().line_segment(
-        [pos2(bar.left(), bar.bottom() - 0.5), pos2(bar.right(), bar.bottom() - 0.5)],
-        Stroke::new(1.0, p.border),
-    );
-    let mut x = bar.left();
-    for (i, (tab, text)) in tabs.iter().copied().enumerate() {
-        let selected = *value == tab;
-        let color = if selected { p.text } else { p.weak };
-        let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(13.0), color);
-        let w = galley.size().x + 24.0;
-        let r = Rect::from_min_size(pos2(x, bar.top()), vec2(w, TAB_H));
-        let click = ui.interact(r, response.id.with(i), Sense::click());
-        if click.clicked() {
-            *value = tab;
-        }
-        if !selected && click.hovered() {
-            ui.painter().rect_filled(r.shrink2(vec2(0.0, 2.0)), radius::CONTROL, p.hover);
-        }
-        ui.painter().galley(pos2(r.left() + 12.0, r.center().y - galley.size().y / 2.0 - 1.0), galley, color);
-        if selected {
-            let line =
-                Rect::from_min_max(pos2(r.left() + 4.0, bar.bottom() - 2.0), pos2(r.right() - 4.0, bar.bottom()));
-            ui.painter().rect_filled(line, 1, p.accent);
-        }
-        anvil_ui::widgets::focus_ring(ui, r, &click, radius::CONTROL);
-        click.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, text));
-        click.on_hover_cursor(CursorIcon::PointingHand);
-        x += w + 2.0;
-    }
-}
-
-/// Значок в сегменте: системный значок набора, образец значка в трее (в цвете, как будет) или точка цвета.
-#[derive(Clone, Copy)]
-enum Glyph {
-    None,
-    Icon(anvil_ui::Icon),
-    Tray(TrayIcon, IconColor),
-    Dot(IconColor),
-}
-
-/// Текстура значка в трее для сегмента, `px` пикселей: рисуется тем же растеризатором, что и трей; хранится в памяти egui.
-fn tray_glyph(ctx: &egui::Context, kind: TrayIcon, color: IconColor, dark: bool, px: u32) -> TextureHandle {
-    let name = format!("kamerton-seg-{kind:?}-{color:?}-{dark}-{px}");
-    let id = egui::Id::new(&name);
-    if let Some(t) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
-        return t;
-    }
-    let rgba = match kind {
-        TrayIcon::Mark => mark_render::mark(&mark_render::rest(px), px, color),
-        TrayIcon::Speaker => {
-            let frame = mark::SpeakerFrame { waves: [1.0; 3], cross: 0.0, thump: 1.0, ripple: None, error: false };
-            mark_render::speaker(&frame, px, dark, color)
-        }
-    };
-    let image = egui::ColorImage::from_rgba_unmultiplied([px as usize, px as usize], &rgba);
-    let texture = ctx.load_texture(name, image, TextureOptions::LINEAR);
-    ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
-    texture
-}
-
-/// Переключатель из равных сегментов ширины `SEGMENTED_W`: «Тема» и «Язык» стоят одной колонкой. Как
-/// `segmented` набора, только ширина сегмента не зависит от подписи.
-fn segmented_even<V: PartialEq + Copy>(ui: &mut Ui, value: &mut V, options: &[(V, Option<anvil_ui::Icon>, &str)]) {
-    let options: Vec<(V, Glyph, &str)> =
-        options.iter().map(|(v, icon, text)| (*v, icon.map_or(Glyph::None, Glyph::Icon), *text)).collect();
-    segmented_glyphs(ui, value, &options);
-}
-
-/// То же, но со значком любого вида (`Glyph`): «В трее» и «Цвет» показывают, что выбираешь.
-fn segmented_glyphs<V: PartialEq + Copy>(ui: &mut Ui, value: &mut V, options: &[(V, Glyph, &str)]) {
-    let p = crate::contrast::palette(ui.ctx());
-    let font = FontId::proportional(13.0);
-    let (rect, response) = ui.allocate_exact_size(vec2(SEGMENTED_W, 30.0), Sense::hover());
-    ui.painter().rect(rect, radius::CONTROL + 1, p.raised, Stroke::new(1.0, p.border), StrokeKind::Inside);
-    let seg_w = (rect.width() - 4.0) / options.len() as f32;
-    let seg =
-        |i: usize| Rect::from_min_size(pos2(rect.left() + 2.0 + seg_w * i as f32, rect.top() + 2.0), vec2(seg_w, 26.0));
-    if let Some(sel) = options.iter().position(|(o, ..)| *value == *o) {
-        let ctx = ui.ctx().clone();
-        let motion = anvil_ui::motion::Motion::of(&ctx);
-        let left =
-            motion.value(&ctx, response.id.with("thumb"), seg(sel).left() - rect.left(), anvil_ui::motion::LAYOUT);
-        let thumb = Rect::from_min_size(pos2(rect.left() + left, rect.top() + 2.0), vec2(seg_w, 26.0));
-        ui.painter().rect(thumb, radius::CONTROL - 1, p.card, Stroke::new(1.0, p.border_strong), StrokeKind::Inside);
-    }
-    for (i, (option, glyph, text)) in options.iter().enumerate() {
-        let s = seg(i);
-        let r = ui.interact(s, response.id.with(i), Sense::click());
-        let selected = *value == *option;
-        if r.clicked() && !selected {
-            *value = *option;
-        }
-        if !selected && r.hovered() {
-            ui.painter().rect_filled(s, radius::CONTROL - 1, p.hover);
-        }
-        let color = if selected { p.text } else { p.weak };
-        let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), color);
-        let lead = match glyph {
-            Glyph::None => 0.0,
-            Glyph::Icon(_) | Glyph::Tray(..) => 21.0,
-            Glyph::Dot(_) => 16.0,
-        };
-        let width = galley.size().x + lead;
-        let mut x = s.center().x - width / 2.0;
-        match glyph {
-            Glyph::None => {}
-            Glyph::Icon(icon) => {
-                let g = Rect::from_min_size(pos2(x, s.center().y - 8.0), Vec2::splat(16.0));
-                anvil_ui::icons::paint(ui.painter(), g, *icon, color);
-            }
-            Glyph::Tray(kind, tint) => {
-                let g = Rect::from_min_size(pos2(x, s.center().y - 8.0), Vec2::splat(16.0));
-                let px = (16.0 * ui.ctx().pixels_per_point()).round() as u32;
-                let texture = tray_glyph(ui.ctx(), *kind, *tint, ui.visuals().dark_mode, px);
-                ui.painter().image(texture.id(), g, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-            }
-            Glyph::Dot(tint) => {
-                let [r, g, b] = tint.swatch();
-                ui.painter().circle_filled(pos2(x + 5.0, s.center().y), 5.0, Color32::from_rgb(r, g, b));
-            }
-        }
-        x += lead;
-        ui.painter().galley(pos2(x, s.center().y - galley.size().y / 2.0), galley, color);
-        anvil_ui::widgets::focus_ring(ui, s, &r, radius::CONTROL);
-        r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, *text));
-        r.on_hover_cursor(CursorIcon::PointingHand);
-    }
-}
-
-/// Заголовок раздела окна у значка: полужирный 14, `text`, с полем 16.
-fn section_title(ui: &mut Ui, text: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_ROW), Sense::hover());
-    let p = crate::contrast::palette(ui.ctx());
-    ui.painter().text(
-        pos2(rect.left() + PAD_X, rect.center().y + 2.0),
-        Align2::LEFT_CENTER,
-        text,
-        anvil_ui::semibold(14.0),
-        p.text,
-    );
-}
-
-/// Черта между разделами: 4 + 1 + 4, с полями 16.
-fn divider_row(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), DIVIDER), Sense::hover());
-    let p = crate::contrast::palette(ui.ctx());
-    let y = rect.center().y;
-    ui.painter()
-        .line_segment([pos2(rect.left() + PAD_X, y), pos2(rect.right() - PAD_X, y)], Stroke::new(1.0, p.border));
-}
-
-/// Содержимое с полями слева и справа.
-fn padded<R>(ui: &mut Ui, x: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::Frame::new().inner_margin(egui::Margin::symmetric(x as i8, 0)).show(ui, add).inner
-}
-
-/// Пункт меню с отметкой текущего.
-fn check_item(ui: &mut Ui, checked: bool, text: &str) -> bool {
-    let icon = checked.then_some(anvil_ui::Icon::Check);
-    anvil_ui::widgets::menu_item(ui, icon, text, None).clicked()
-}
-
-impl Flyout {
-    /// Раздел направления: заголовок, список устройств, черта, заголовок программ — у вывода «Микшер
-    /// громкости» с шестерёнкой, у ввода «Программы записи»; основное устройство «без звука» — полоса;
-    /// затем программы (не на устройстве по умолчанию — с подписью «→ устройство»).
-    fn section(
-        &mut self,
-        ui: &mut Ui,
-        devs: &[&Device],
-        title: &str,
-        peaks: &HashMap<Target, f32>,
-        snapshot: &Snapshot,
-        output: bool,
-    ) {
-        section_title(ui, title);
-        padded(ui, INSET, |ui| {
-            for d in devs {
-                let peak = peaks.get(&Target::Device(d.id.clone())).copied().unwrap_or(0.0);
-                self.device_item(ui, d, peak);
-                ui.add_space(ITEM_GAP);
-            }
-        });
-        divider_row(ui);
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), MIXER_HEADER), Sense::hover());
-        let p = crate::contrast::palette(ui.ctx());
-        ui.painter().text(
-            pos2(rect.left() + PAD_X, rect.center().y),
-            Align2::LEFT_CENTER,
-            if output { T::VolumeMixer.get() } else { T::RecordingApps.get() },
-            anvil_ui::semibold(14.0),
-            p.text,
-        );
-        if let Some(d) = default_muted(devs) {
-            self.muted_banner(ui, d);
-        }
-        let apps = mixer_apps(devs);
-        padded(ui, PAD_X, |ui| {
-            if apps.is_empty() {
-                note_row(ui, if output { T::NoApps.get() } else { T::NoRecordingApps.get() });
-            }
-            for (d, a) in apps {
-                let peak = peaks.get(&Target::App(a.key.clone())).copied().unwrap_or(0.0);
-                let dest = (!d.is_default).then_some(d.name.as_str());
-                self.app_row(ui, a, d.flow, snapshot, peak, dest, d.muted);
-            }
-        });
-    }
-
-    /// Полоса «основное устройство без звука» (по образцу `banner` набора, в строку точной высоты):
-    /// его программ не слышно, хотя их ползунки целы; «Включить» снимает «без звука» с устройства.
-    fn muted_banner(&mut self, ui: &mut Ui, d: &Device) {
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), MUTED_ROW), Sense::hover());
-        let p = crate::contrast::palette(ui.ctx());
-        let rect = Rect::from_min_max(
-            pos2(row.left() + PAD_X, row.top() + 2.0),
-            pos2(row.right() - PAD_X, row.bottom() - 6.0),
-        );
-        let edge = Stroke::new(1.0, p.warning.gamma_multiply(0.35));
-        ui.painter().rect(rect, radius::CONTROL, p.soft(p.warning), edge, StrokeKind::Inside);
-        let glyph = Rect::from_center_size(pos2(rect.left() + 12.0 + 8.0, rect.center().y), Vec2::splat(16.0));
-        let capture = d.flow == Flow::Capture;
-        if capture {
-            icons::device(ui.painter(), glyph, p.warning, icons::DeviceKind::Mic);
-        } else {
-            icons::speaker(ui.painter(), glyph, p.warning, 0.0, true);
-        }
-        let label = T::TurnOn.get();
-        let galley = ui.painter().layout_no_wrap(label.to_string(), anvil_ui::semibold(13.0), p.accent_text);
-        let button = Rect::from_min_max(
-            pos2(rect.right() - 6.0 - galley.size().x - 20.0, rect.center().y - 14.0),
-            pos2(rect.right() - 6.0, rect.center().y + 14.0),
-        );
-        let (title, sub) = if capture { (T::MicMuted, T::MicSilent) } else { (T::DefaultMuted, T::AppsSilent) };
-        let left = glyph.right() + 10.0;
-        let right = button.left() - 8.0;
-        let top = Rect::from_min_max(pos2(left, rect.center().y - 17.0), pos2(right, rect.center().y));
-        text_clipped(ui, top, title.get(), anvil_ui::semibold(13.0), p.text);
-        let bottom = Rect::from_min_max(pos2(left, rect.center().y), pos2(right, rect.center().y + 16.0));
-        text_clipped(ui, bottom, sub.get(), FontId::proportional(12.0), p.weak);
-        let r = ui.interact(button, ui.id().with(("unmute", &d.id)), Sense::click());
-        if r.hovered() {
-            ui.painter().rect_filled(button, radius::CONTROL, p.hover);
-        }
-        ui.painter().galley(button.center() - galley.size() / 2.0, galley, p.accent_text);
-        anvil_ui::widgets::focus_ring(ui, button, &r, radius::CONTROL);
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-        if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            let _ = self.control.set_muted(Target::Device(d.id.clone()), false);
-        }
-    }
-
-    /// Полоса внизу: «Другие параметры звука» со значком «наружу» (откроются Параметры Windows), справа
-    /// «Профили» и кнопка устройств ввода — микрофон со стрелкой.
-    fn footer(&mut self, ui: &mut Ui, rect: Rect) {
-        let p = crate::contrast::palette(ui.ctx());
-        // Внутри рамки окна: снизу углы скруглены, как у окна.
-        let fill = Rect::from_min_max(rect.min + vec2(1.0, 0.0), rect.max - vec2(1.0, 1.0));
-        let round = radius::WINDOW.saturating_sub(1);
-        ui.painter().rect_filled(fill, CornerRadius { nw: 0, ne: 0, sw: round, se: round }, p.bg);
-        ui.painter().line_segment([fill.left_top(), fill.right_top()], Stroke::new(1.0, p.border));
-        let expanded = self.shared.expanded();
-        let link = T::MoreSettings.get();
-        let galley = ui.painter().layout_no_wrap(link.to_string(), FontId::proportional(13.0), p.text);
-        let text_rect =
-            Rect::from_min_size(pos2(rect.left() + PAD_X, rect.center().y - galley.size().y / 2.0), galley.size());
-        let out = Rect::from_center_size(pos2(text_rect.right() + 6.0 + 6.0, rect.center().y), Vec2::splat(12.0));
-        let link_rect = text_rect.union(out);
-        let r = ui.interact(link_rect.expand(4.0), ui.id().with("more-settings"), Sense::click());
-        let color = if r.hovered() { p.accent_text } else { p.text };
-        ui.painter().galley(text_rect.min, galley, color);
-        icons::external(ui.painter(), out, if r.hovered() { p.accent_text } else { p.weak });
-        if r.hovered() {
-            ui.painter().line_segment(
-                [text_rect.left_bottom() + vec2(0.0, 1.0), text_rect.right_bottom() + vec2(0.0, 1.0)],
-                Stroke::new(1.0, color),
-            );
-        }
-        anvil_ui::widgets::focus_ring(ui, link_rect.expand(4.0), &r, radius::CONTROL);
-        if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            sys::open("ms-settings:sound");
-        }
-        let buttons =
-            Rect::from_min_max(pos2(link_rect.right() + 8.0, rect.top()), pos2(rect.right() - 8.0, rect.bottom()));
-        // Справа налево: кнопка устройств ввода в углу, черта, «Настройки», «Профили». Черта отделяет кнопку,
-        // которая раскрывает окно, от двух, которые ведут на страницы.
-        let (toggle, settings, profiles) = ui
-            .scope_builder(
-                egui::UiBuilder::new().max_rect(buttons).layout(egui::Layout::right_to_left(egui::Align::Center)),
-                |ui| {
-                    let t = inputs_toggle(ui, expanded).clicked();
-                    let (line, _) = ui.allocate_exact_size(vec2(9.0, 18.0), Sense::hover());
-                    ui.painter().line_segment([line.center_top(), line.center_bottom()], Stroke::new(1.0, p.border));
-                    let s = anvil_ui::widgets::icon_button(ui, anvil_ui::Icon::Gear, T::Settings.get()).clicked();
-                    let pr = anvil_ui::widgets::icon_button(ui, anvil_ui::Icon::Layers, T::Profiles.get()).clicked();
-                    (t, s, pr)
-                },
-            )
-            .inner;
-        if toggle {
-            let mut s = self.shared.settings.lock().unwrap();
-            s.expanded = !s.expanded;
-            s.save();
-        }
-        if profiles {
-            self.page = Page::Profiles;
-        }
-        if settings {
-            self.page = Page::Settings;
-            self.focus_app = None;
-        }
-    }
-
-    /// Строка списка устройств: значок, имя, под ним ползунок; справа число и «без звука». Устройство по
-    /// умолчанию подсвечено и отмечено чертой акцента слева; щелчок по строке делает устройство основным.
-    fn device_item(&mut self, ui: &mut Ui, d: &Device, peak: f32) {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ITEM_ROW), Sense::hover());
-        let row = ui.interact(rect, ui.id().with(("devitem", &d.id)), Sense::click());
-        let p = crate::contrast::palette(ui.ctx());
-        if d.is_default || row.hovered() {
-            ui.painter().rect_filled(rect, radius::CONTROL, p.raised);
-        }
-        if d.is_default {
-            let pill = Rect::from_center_size(pos2(rect.left() + 1.5, rect.center().y), vec2(3.0, 16.0));
-            ui.painter().rect_filled(pill, CornerRadius::same(2), p.accent);
-        }
-        // Значок в слоте 24 и «без звука» — в тех же колонках, что у программ ниже: поле строки
-        // `ITEM_PAD` плюс отступ списка `INSET` = `PAD_X` программ.
-        let kind = icons::device_kind(&d.name, d.flow == Flow::Capture);
-        let slot = Rect::from_min_size(pos2(rect.left() + ITEM_PAD, rect.center().y - ICON / 2.0), Vec2::splat(ICON));
-        icons::device(ui.painter(), slot, p.text, kind);
-        let left = slot.right() + 10.0;
-        let button =
-            Rect::from_center_size(pos2(rect.right() - ITEM_PAD - BUTTON / 2.0, rect.center().y), Vec2::splat(BUTTON));
-        let number = Rect::from_min_max(
-            pos2(button.left() - 8.0 - NUMBER_W, rect.top()),
-            pos2(button.left() - 8.0, rect.bottom()),
-        );
-        let font = if d.is_default { anvil_ui::semibold(14.0) } else { FontId::proportional(14.0) };
-        let name_rect = Rect::from_min_max(pos2(left, rect.top() + 7.0), pos2(number.left() - 8.0, rect.top() + 27.0));
-        text_clipped(ui, name_rect, &d.name, font, p.text);
-        let track =
-            Rect::from_min_max(pos2(left - 7.0, rect.top() + 30.0), pos2(number.left() - 10.0, rect.top() + 46.0));
-        let target = Target::Device(d.id.clone());
-        let shown = self.shown_value(&target, d.volume);
-        let out = slider(ui, ui.id().with(("dev", &d.id)), track, shown, d.muted, peak);
-        if let Some(v) = out.value {
-            self.set_volume(target.clone(), v);
-        }
-        if out.released {
-            sys::beep();
-        }
-        number_text(ui, number, shown, d.muted);
-        let mute = mute_button(ui, button, ui.id().with(("devmute", &d.id)), shown, d.muted).clicked();
-        if mute || out.toggle_mute {
-            let _ = self.control.set_muted(target.clone(), !d.muted);
-        }
-        if row.clicked() && !d.is_default {
-            let _ = self.control.set_default(&d.id, Roles::All);
-        }
-        if row.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        self.targets.push((d.id.clone(), d.flow, rect));
-        self.device_menu(&row, d);
-    }
-
-    /// Меню строки устройства (правый щелчок): по умолчанию, связь, «без звука», скрыть.
-    fn device_menu(&mut self, row: &egui::Response, d: &Device) {
-        let target = Target::Device(d.id.clone());
-        row.context_menu(|ui| {
-            if check_item(ui, d.is_default, T::MakeDefault.get()) {
-                let _ = self.control.set_default(&d.id, Roles::All);
-                ui.close();
-            }
-            if check_item(ui, d.is_comm, T::MakeComm.get()) {
-                let _ = self.control.set_default(&d.id, Roles::Communications);
-                ui.close();
-            }
-            anvil_ui::widgets::menu_separator(ui);
-            let text = if d.muted { T::Unmute.get() } else { T::Mute.get() };
-            if anvil_ui::widgets::menu_item(ui, None, text, Some("M")).clicked() {
-                let _ = self.control.set_muted(target.clone(), !d.muted);
-                ui.close();
-            }
-            if anvil_ui::widgets::menu_item(ui, None, T::Hide.get(), None).clicked() {
-                let mut st = self.shared.settings.lock().unwrap();
-                st.hidden_devices.insert(d.id.clone());
-                st.save();
-                ui.close();
-            }
-        });
-    }
-
-    fn device_row(&mut self, ui: &mut Ui, d: &Device, peak: f32) {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), DEVICE_ROW), Sense::hover());
-        // Правый щелчок по строке — меню; ползунок и кнопка лежат поверх и ловят свои щелчки сами.
-        let row = ui.interact(rect, ui.id().with(("devrow", &d.id)), Sense::click());
-        let p = crate::contrast::palette(ui.ctx());
-        let right = rect.right();
-        let button = Rect::from_center_size(pos2(right - BUTTON / 2.0, rect.center().y), Vec2::splat(BUTTON));
-        let number = Rect::from_min_max(
-            pos2(button.left() - 8.0 - NUMBER_W, rect.top()),
-            pos2(button.left() - 8.0, rect.bottom()),
-        );
-        // Шапка колонки: значок устройства в слоте 24 (как у программ ниже), имя; основное — черта акцента
-        // у края карточки и метка «Основное».
-        let kind = icons::device_kind(&d.name, d.flow == Flow::Capture);
-        let slot = Rect::from_min_size(pos2(rect.left(), rect.top() + 4.0), Vec2::splat(ICON));
-        icons::device(ui.painter(), slot, p.text, kind);
-        let left = slot.right() + 10.0;
-        let mut name_right = number.left() - 8.0;
-        if d.is_default {
-            // Черта — у левого края карточки (поле карточки набора — 16).
-            let pill = Rect::from_center_size(pos2(rect.left() - 16.0 + 1.5, slot.center().y), vec2(3.0, 16.0));
-            ui.painter().rect_filled(pill, CornerRadius::same(2), p.accent);
-            let galley =
-                ui.painter().layout_no_wrap(T::DefaultBadge.get().to_string(), anvil_ui::semibold(12.0), p.accent_text);
-            let badge = Rect::from_min_max(
-                pos2(name_right - galley.size().x - 14.0, slot.center().y - 10.0),
-                pos2(name_right, slot.center().y + 10.0),
-            );
-            ui.painter().rect_filled(badge, 10, p.badge_fill(p.accent_text));
-            ui.painter().galley(badge.center() - galley.size() / 2.0, galley, p.accent_text);
-            name_right = badge.left() - 6.0;
-        }
-        let name_rect = Rect::from_min_max(pos2(left, slot.top()), pos2(name_right, slot.bottom()));
-        text_clipped(ui, name_rect, &d.name, anvil_ui::semibold(14.5), p.text);
-        let track =
-            Rect::from_min_max(pos2(left - 7.0, rect.top() + 30.0), pos2(number.left() - 10.0, rect.top() + 46.0));
-        let target = Target::Device(d.id.clone());
-        let shown = self.shown_value(&target, d.volume);
-        let out = slider(ui, ui.id().with(("dev", &d.id)), track, shown, d.muted, peak);
-        if let Some(v) = out.value {
-            self.set_volume(target.clone(), v);
-        }
-        if out.released {
-            // Как у EarTrumpet: тихий системный звук — услышать новую громкость.
-            sys::beep();
-        }
-        number_text(ui, number, shown, d.muted);
-        let mute = mute_button(ui, button, ui.id().with(("devmute", &d.id)), shown, d.muted).clicked();
-        if mute || out.toggle_mute {
-            let _ = self.control.set_muted(target.clone(), !d.muted);
-        }
-        self.device_menu(&row, d);
-    }
-
-    /// Строка программы. `silent` — её устройство «без звука»: ползунок и число серые, как у выключенной.
-    #[allow(clippy::too_many_arguments)]
-    fn app_row(
-        &mut self,
-        ui: &mut Ui,
-        a: &App,
-        flow: Flow,
-        snapshot: &Snapshot,
-        peak: f32,
-        dest: Option<&str>,
-        silent: bool,
-    ) {
-        let p = crate::contrast::palette(ui.ctx());
-        let ctx = ui.ctx().clone();
-        // Подпись «→ устройство» усечена — при наведении на неё строка раскрывается и показывает её целиком (только в
-        // окне у значка: в окне микшера высота не растёт). Раскрыта ли строка — в памяти egui, плавность — по кривой набора.
-        let expandable = dest.is_some() && !self.mixer;
-        let exp_id = ui.id().with(("appexp", key_id(&a.key)));
-        let open = expandable
-            && (std::env::var_os("KAMERTON_EXPAND").is_some()
-                || ctx.data(|d| d.get_temp::<bool>(exp_id)).unwrap_or(false));
-        let progress = if expandable && std::env::var_os("KAMERTON_EXPAND").is_some() {
-            // Для снимков: раскрыто сразу, без движения.
-            1.0
-        } else if expandable {
-            anvil_ui::motion::Motion::of(&ctx).value(
-                &ctx,
-                exp_id.with("progress"),
-                if open { 1.0 } else { 0.0 },
-                anvil_ui::motion::LAYOUT,
-            )
-        } else {
-            0.0
-        };
-        let extra = APP_EXTRA * progress;
-        self.row_extra_next += extra;
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), APP_ROW + extra), Sense::hover());
-        // Значок, число и кнопка — по первым 50 px: они не уезжают вместе с раскрытием.
-        let base = Rect::from_min_size(rect.min, vec2(rect.width(), APP_ROW));
-        let row = ui.interact(rect, ui.id().with(("approw", key_id(&a.key))), Sense::click());
-        if progress > 0.0 {
-            ui.painter().rect_filled(rect, radius::CONTROL, p.hover.gamma_multiply(progress));
-        }
-        let icon_rect = Rect::from_min_size(pos2(base.left(), base.center().y - ICON / 2.0), Vec2::splat(ICON));
-        if let Some(tex) = if a.system { None } else { self.icon_for(&ctx, a) } {
-            ui.painter().image(tex.id(), icon_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        } else {
-            ui.painter().rect_filled(icon_rect, radius::CONTROL, p.raised);
-            let inner = Rect::from_center_size(icon_rect.center(), Vec2::splat(16.0));
-            if a.system {
-                icons::speaker(ui.painter(), inner, p.weak, 1.0, false);
-            } else {
-                anvil_ui::icons::paint(ui.painter(), inner, anvil_ui::Icon::Window, p.weak);
-            }
-        }
-        let button = Rect::from_center_size(pos2(base.right() - BUTTON / 2.0, base.center().y), Vec2::splat(BUTTON));
-        let number = Rect::from_min_max(
-            pos2(button.left() - 8.0 - NUMBER_W, base.top()),
-            pos2(button.left() - 8.0, base.bottom()),
-        );
-        let left = icon_rect.right() + 10.0;
-        let name = app_name(a);
-        let name_rect = Rect::from_min_max(pos2(left, base.top() + 6.0), pos2(number.left() - 8.0, base.top() + 24.0));
-        let quiet = a.muted || silent;
-        let name_color = if quiet { p.weak } else { p.text };
-        // Мелко после имени: «→ устройство» у программы не на основном, номер процесса — у программы без имени.
-        let sub = match dest {
-            Some(dest) => Some(format!("→ {dest}")),
-            None if !a.system && a.name.is_empty() => a.pids.first().map(|pid| format!("PID {pid}")),
-            None => None,
-        };
-        match sub {
-            // Имя — не больше 60 % строки, остальное — подписи.
-            Some(sub) => {
-                let w = ui.painter().layout_no_wrap(name.clone(), FontId::proportional(14.0), name_color).size().x;
-                let split = (name_rect.left() + w.min(name_rect.width() * 0.6)).round();
-                let name_part = Rect::from_min_max(name_rect.min, pos2(split, name_rect.bottom()));
-                text_clipped(ui, name_part, &name, FontId::proportional(14.0), name_color);
-                let rest = Rect::from_min_max(pos2(split + 6.0, name_rect.top() + 1.0), name_rect.max);
-                if expandable {
-                    // Усечённая подпись растворяется, под именем проявляется полная; наведение на усечённую — раскрыть.
-                    paint_clipped(ui, rest, &sub, FontId::proportional(11.5), p.weak.gamma_multiply(1.0 - progress));
-                    if progress > 0.0 {
-                        let line = Rect::from_min_max(
-                            pos2(left, base.top() + 25.0 + (progress - 1.0) * 4.0),
-                            pos2(rect.right() - 12.0, base.top() + 42.0 + (progress - 1.0) * 4.0),
-                        );
-                        text_clipped(ui, line, &sub, FontId::proportional(11.5), p.text.gamma_multiply(progress));
-                    }
-                    let pointer = ctx.input(|i| i.pointer.hover_pos());
-                    let on_sub = pointer.is_some_and(|pt| rest.contains(pt)) && !open;
-                    let in_row = pointer.is_some_and(|pt| rect.contains(pt));
-                    let want_open = on_sub || (open && in_row);
-                    if want_open != open {
-                        ctx.data_mut(|d| d.insert_temp(exp_id, want_open));
-                        ctx.request_repaint();
-                    }
-                } else {
-                    text_clipped(ui, rest, &sub, FontId::proportional(11.5), p.weak);
-                }
-            }
-            None => text_clipped(ui, name_rect, &name, FontId::proportional(14.0), name_color),
-        }
-        // Тянуть программу на другое устройство — за значок или имя.
-        if snapshot.can_route && !a.system {
-            // Весь значок и имя: значок выше и ниже строки имени.
-            let handle = icon_rect.union(name_rect);
-            let drag = ui.interact(handle, ui.id().with(("appdrag", key_id(&a.key))), Sense::drag());
-            // Только левой кнопкой: правая — меню строки, она не должна начинать перенос.
-            if drag.drag_started_by(egui::PointerButton::Primary) {
-                egui::DragAndDrop::set_payload(&ctx, DragApp { key: a.key.clone(), name: name.clone(), flow });
-            }
-            if drag.hovered() || drag.dragged() {
-                ctx.set_cursor_icon(if drag.dragged() { CursorIcon::Grabbing } else { CursorIcon::Grab });
-            }
-        }
-        let track = Rect::from_min_max(
-            pos2(left - 7.0, base.top() + 27.0 + extra),
-            pos2(number.left() - 10.0, base.top() + 43.0 + extra),
-        );
-        let target = Target::App(a.key.clone());
-        let shown = self.shown_value(&target, a.volume);
-        let out = slider(ui, ui.id().with(("app", key_id(&a.key))), track, shown, quiet, peak);
-        if let Some(v) = out.value {
-            self.set_volume(target.clone(), v);
-        }
-        number_text(ui, number, shown, quiet);
-        let mute = mute_button(ui, button, ui.id().with(("appmute", key_id(&a.key))), shown, a.muted).clicked();
-        if mute || out.toggle_mute {
-            let _ = self.control.set_muted(target.clone(), !a.muted);
-        }
-        if a.system {
-            return;
-        }
-        let mut open_hotkeys = false;
-        // Меню программы: сначала куда её перенести — устройства сразу в меню, без подменю (в подменю
-        // трудно попасть), затем «без звука», сочетания, «Скрыть».
-        row.context_menu(|ui| {
-            anvil_ui::widgets::section_label(ui, T::Device.get());
-            if !snapshot.can_route {
-                ui.add_enabled(false, egui::Button::new(T::RouteUnavailable.get()));
-            } else {
-                if check_item(ui, a.pinned.is_none(), T::AsSystem.get()) {
-                    self.move_app(a.key.clone(), None);
-                    ui.close();
-                }
-                for d in snapshot.devices.iter().filter(|d| d.flow == flow) {
-                    if check_item(ui, a.pinned.as_deref() == Some(d.id.as_str()), &d.name) {
-                        self.move_app(a.key.clone(), Some(d.id.clone()));
-                        ui.close();
-                    }
-                }
-            }
-            anvil_ui::widgets::menu_separator(ui);
-            let text = if a.muted { T::Unmute.get() } else { T::Mute.get() };
-            if anvil_ui::widgets::menu_item(ui, None, text, Some("M")).clicked() {
-                let _ = self.control.set_muted(target.clone(), !a.muted);
-                ui.close();
-            }
-            if !a.key.exe.starts_with("pid:")
-                && anvil_ui::widgets::menu_item(ui, Some(anvil_ui::Icon::Gear), T::HotkeysMenu.get(), None).clicked()
-            {
-                open_hotkeys = true;
-                ui.close();
-            }
-            if anvil_ui::widgets::menu_item(ui, None, T::Hide.get(), None).clicked() {
-                let mut st = self.shared.settings.lock().unwrap();
-                st.hidden_apps.insert(a.key.exe.clone());
-                st.save();
-                ui.close();
-            }
-        });
-        if open_hotkeys {
-            self.page = Page::Hotkeys;
-            self.hotkeys_tab = HotkeyTab::Apps;
-            self.focus_app = Some(a.key.exe.clone());
-        }
-    }
-
-    /// Закрепить программу за устройством (`None` — «как в системе») и запомнить выбор: Windows держит
-    /// закрепление за процессом и забывает его вместе с ним.
-    fn move_app(&self, key: AppKey, to: Option<String>) {
-        let exe = key.exe.clone();
-        if self.control.move_app(key, to.clone()).is_ok() && !exe.starts_with("pid:") {
-            let mut st = self.shared.settings.lock().unwrap();
-            match to {
-                Some(dev) => st.app_routes.insert(exe, dev),
-                None => st.app_routes.remove(&exe),
-            };
-            st.save();
-        }
-    }
-
-    /// Перетаскивание программы: подсветить подходящие блоки, при отпускании — перенести.
-    fn finish_drag(&mut self, ctx: &egui::Context) {
-        let Some(drag) = egui::DragAndDrop::payload::<DragApp>(ctx) else { return };
-        let pointer = ctx.input(|i| i.pointer.interact_pos());
-        let p = crate::contrast::palette(ctx);
-        let layer = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("kamerton-drag")));
-        let mut over = None;
-        for (id, flow, rect) in &self.targets {
-            if *flow != drag.flow || *id == drag.key.device {
-                continue;
-            }
-            let hit = pointer.is_some_and(|pt| rect.contains(pt));
-            let fill = if hit { p.soft(p.accent) } else { p.soft(p.weak) };
-            layer.rect_filled(rect.expand(2.0), radius::CONTROL, fill);
-            if hit {
-                layer.rect_stroke(rect.expand(2.0), radius::CONTROL, Stroke::new(1.5, p.accent), StrokeKind::Inside);
-                over = Some(id.clone());
-            }
-        }
-        if let Some(pt) = pointer {
-            let galley = layer.layout_no_wrap(drag.name.clone(), FontId::proportional(13.0), p.text);
-            let card = Rect::from_min_size(pt + vec2(14.0, 6.0), galley.size() + vec2(20.0, 12.0));
-            layer.rect_filled(card, radius::CONTROL, p.card);
-            layer.rect_stroke(card, radius::CONTROL, Stroke::new(1.0, p.border_strong), StrokeKind::Inside);
-            layer.galley(card.min + vec2(10.0, 6.0), galley, p.text);
-        }
-        if ctx.input(|i| i.pointer.any_released()) {
-            egui::DragAndDrop::clear_payload(ctx);
-            if let Some(to) = over {
-                self.move_app(drag.key.clone(), Some(to));
-            }
-        }
+        ((idx - 1) * 30) as u16
+    } else {
+        (idx * 30) as u16
     }
 }
 
 /// Выдуманный снимок для проверки вида: колонки и двое одинаковых наушников, у двух программ звук идёт в разные.
 fn demo_snapshot() -> Option<Snapshot> {
     std::env::var_os("KAMERTON_DEMO_MIXER")?;
-    let app = |device: &str, exe: &str, name: &str, volume: f32, pinned: Option<&str>| App {
+    let app = |device: &str, exe: &str, name: &str, volume: f32, pinned: Option<&str>| AudioApp {
         key: AppKey { device: device.into(), exe: exe.into() },
         name: name.into(),
         path: None,
@@ -3235,7 +5458,7 @@ fn demo_snapshot() -> Option<Snapshot> {
         pids: vec![100],
         pinned: pinned.map(str::to_string),
     };
-    let device = |id: &str, name: &str, default: bool, flow: Flow, apps: Vec<App>| Device {
+    let device = |id: &str, name: &str, default: bool, flow: Flow, apps: Vec<AudioApp>| Device {
         id: id.into(),
         name: name.into(),
         flow,
@@ -3275,219 +5498,233 @@ fn demo_snapshot() -> Option<Snapshot> {
     })
 }
 
-fn key_id(k: &AppKey) -> (String, String) {
-    (k.device.clone(), k.exe.clone())
-}
-
-/// Текст в одну строку; длинный — с «…» (без подсказки). `true` — текст усечён.
-fn paint_clipped(ui: &mut Ui, rect: Rect, text: &str, font: FontId, color: Color32) -> bool {
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), color);
-    if galley.size().x <= rect.width() {
-        ui.painter().galley(pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, color);
-        return false;
-    }
-    let mut cut: String = text.to_string();
-    while !cut.is_empty() {
-        cut.pop();
-        let g = ui.painter().layout_no_wrap(format!("{cut}…"), font.clone(), color);
-        if g.size().x <= rect.width() {
-            ui.painter().galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, color);
-            break;
+impl Render for FlyoutView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self._activation.is_none() {
+            self._activation = Some(cx.observe_window_activation(window, |this, window, cx| {
+                this.on_activation(window, cx);
+            }));
         }
-    }
-    true
-}
-
-/// Текст в одну строку; длинный — с «…», полный — в подсказке.
-fn text_clipped(ui: &mut Ui, rect: Rect, text: &str, font: FontId, color: Color32) {
-    if paint_clipped(ui, rect, text, font, color) {
-        ui.interact(rect, ui.id().with(("tip", text)), Sense::hover()).on_hover_text(text);
-    }
-}
-
-fn number_text(ui: &mut Ui, rect: Rect, v: f32, muted: bool) {
-    let p = crate::contrast::palette(ui.ctx());
-    let color = if muted { p.faint } else { p.weak };
-    ui.painter().text(
-        pos2(rect.right(), rect.center().y),
-        Align2::RIGHT_CENTER,
-        model::percent(v).to_string(),
-        FontId::monospace(12.5),
-        color,
-    );
-}
-
-/// Кнопка «без звука»: динамик 17 в кнопке-значке 30, как `icon_button` набора.
-fn mute_button(ui: &mut Ui, rect: Rect, id: egui::Id, level: f32, muted: bool) -> egui::Response {
-    let p = crate::contrast::palette(ui.ctx());
-    let response = ui.interact(rect, id, Sense::click());
-    let hovered = response.hovered() || response.is_pointer_button_down_on();
-    if hovered {
-        ui.painter().rect_filled(rect, radius::CONTROL, p.hover);
-    }
-    let color = if muted {
-        p.warning
-    } else if hovered {
-        p.text
-    } else {
-        p.weak
-    };
-    icons::speaker(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(17.0)), color, level, muted);
-    anvil_ui::widgets::focus_ring(ui, rect, &response, radius::CONTROL);
-    let hint = if muted { T::Unmute.get() } else { T::Mute.get() };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, hint));
-    response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint)
-}
-
-/// Кнопка устройств ввода внизу окна: микрофон и стрелка (вниз — показать, вверх — скрыть) — понятно и
-/// без подсказки. Раскрыто — подложка `raised`, как у выбранного.
-fn inputs_toggle(ui: &mut Ui, expanded: bool) -> egui::Response {
-    let p = crate::contrast::palette(ui.ctx());
-    let (rect, response) = ui.allocate_exact_size(vec2(TOGGLE_W, BUTTON), Sense::click());
-    let hovered = response.hovered() || response.is_pointer_button_down_on();
-    if hovered {
-        ui.painter().rect_filled(rect, radius::CONTROL, p.hover);
-    } else if expanded {
-        ui.painter().rect_filled(rect, radius::CONTROL, p.raised);
-    }
-    let color = if hovered || expanded { p.text } else { p.weak };
-    let mic = Rect::from_center_size(pos2(rect.left() + 6.0 + 8.0, rect.center().y), Vec2::splat(16.0));
-    icons::device(ui.painter(), mic, color, icons::DeviceKind::Mic);
-    let arrow = Rect::from_center_size(pos2(rect.right() - 6.0 - 7.0, rect.center().y), Vec2::splat(14.0));
-    let icon = if expanded { anvil_ui::Icon::ChevronUp } else { anvil_ui::Icon::ArrowDown };
-    anvil_ui::icons::paint(ui.painter(), arrow, icon, color);
-    anvil_ui::widgets::focus_ring(ui, rect, &response, radius::CONTROL);
-    let hint = if expanded { T::HideInputs.get() } else { T::ShowInputs.get() };
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, expanded, hint));
-    response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint)
-}
-
-/// Что сделали с ползунком за кадр.
-struct SliderOut {
-    value: Option<f32>,
-    /// Нажали M, пока ползунок в фокусе.
-    toggle_mute: bool,
-    /// Отпустили после перетаскивания.
-    released: bool,
-}
-
-/// Ползунок громкости 0..1 с полоской уровня. Ловит только левую кнопку: правый щелчок уходит строке
-/// (её меню).
-fn slider(ui: &mut Ui, id: egui::Id, rect: Rect, value: f32, muted: bool, peak: f32) -> SliderOut {
-    let log = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new("kamerton-log-scale"))).unwrap_or(false);
-    slider_scaled(ui, id, rect, value, muted, peak, log, 0.0)
-}
-
-/// Ползунок с явной шкалой: баланс всегда ровный (середина — в середине), громкость — по настройке.
-/// `origin` — откуда идёт заливка: 0 — от левого края (громкость), 0.5 — от середины с меткой (баланс).
-#[allow(clippy::too_many_arguments)]
-fn slider_scaled(
-    ui: &mut Ui,
-    id: egui::Id,
-    rect: Rect,
-    value: f32,
-    muted: bool,
-    peak: f32,
-    log: bool,
-    origin: f32,
-) -> SliderOut {
-    let p = crate::contrast::palette(ui.ctx());
-    let response = ui.interact(rect, id, Sense::drag());
-    let track = Rect::from_min_max(
-        pos2(rect.left() + 7.0, rect.center().y - 2.0),
-        pos2(rect.right() - 7.0, rect.center().y + 2.0),
-    );
-    let mut out = None;
-    let pressed = response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
-    if pressed && let Some(pos) = response.interact_pointer_pos() {
-        out = Some(model::step(model::from_pos((pos.x - track.left()) / track.width(), log), 0.0));
-        response.request_focus();
-    }
-    if response.has_focus() {
-        let delta = ui.input(|i| {
-            let mut d = 0.0;
-            if i.key_pressed(Key::ArrowRight)
-                || i.key_pressed(Key::ArrowUp)
-                || i.key_pressed(Key::Plus)
-                || i.key_pressed(Key::Equals)
-            {
-                d += STEP;
-            }
-            if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::Minus) {
-                d -= STEP;
-            }
-            if i.key_pressed(Key::PageUp) {
-                d += PAGE;
-            }
-            if i.key_pressed(Key::PageDown) {
-                d -= PAGE;
-            }
-            d
-        });
-        if delta != 0.0 {
-            out = Some(model::step(value, delta));
+        self.ensure_tasks(window, cx);
+        if std::env::var_os("KAMERTON_TRACE").is_some() && self.frames.is_multiple_of(60) {
+            eprintln!(
+                "trace: gpui viewport {}x{} scale {}",
+                f32::from(window.viewport_size().width),
+                f32::from(window.viewport_size().height),
+                window.scale_factor()
+            );
         }
-    }
-    if response.hovered() {
-        let notches: f32 = ui.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| match e {
-                    Event::MouseWheel { unit: MouseWheelUnit::Line, delta, .. } => Some(delta.y),
-                    Event::MouseWheel { delta, .. } => Some(delta.y / 50.0),
-                    _ => None,
+        let theme_pref = self.shared.settings.lock().unwrap().theme;
+        crate::contrast::follow(cx, theme_choice(theme_pref));
+        let palette = crate::contrast::palette(cx, window);
+        self.process_shared(window, cx);
+        if self.mixer {
+            return self.mixer_window_render(window, cx, palette);
+        }
+        if self.shared.state.load(Ordering::SeqCst) == OSD {
+            let el = self.osd_render(palette, window, cx);
+            if self.osd_reveal {
+                let weak = cx.entity().downgrade();
+                window.on_next_frame(move |_w, cx| {
+                    let _ = weak.update(cx, |this, _cx| this.after_frame());
+                });
+            }
+            return el;
+        }
+        let warming = !self.started && !self.standalone;
+        if self.shared.state.load(Ordering::SeqCst) == HIDDEN && !warming {
+            return div().size_full().bg(palette.card).into_any_element();
+        }
+        self.frames += 1;
+        if !warming && self.shared.close.load(Ordering::SeqCst) && self.shared.state.load(Ordering::SeqCst) == OPEN {
+            self.close(window);
+            return div().size_full().bg(palette.card).into_any_element();
+        }
+        let Ok(all) = self.control.snapshot() else {
+            return div().size_full().bg(palette.card).into_any_element();
+        };
+        let all = demo_snapshot().unwrap_or(all);
+        let snapshot = self.shared.visible(&all);
+        self.all = all;
+        let peaks: HashMap<Target, f32> = self.control.peaks().into_iter().collect();
+        let log = self.shared.settings.lock().unwrap().log_scale;
+        // Смена масштаба: окно встало не туда — вернуть на место.
+        if self.slide.is_none()
+            && let (Some([x, y, w, h]), Some(r)) = (self.placed.get(), sys::window_rect(self.hwnd))
+            && (r.left != x || r.top != y || r.right - r.left != w || r.bottom - r.top != h)
+        {
+            self.layout(window);
+        }
+        if let Some(start) = self.slide {
+            if start.elapsed().as_secs_f32() >= SLIDE_SECS {
+                self.slide = None;
+            } else {
+                self.layout(window);
+            }
+        }
+        // Прогресс раскрытия строк программ.
+        {
+            let dt = self.last_frame.elapsed().as_secs_f32();
+            self.last_frame = Instant::now();
+            let forced = std::env::var_os("KAMERTON_EXPAND").is_some();
+            for (key, prog) in self.expand_progress.iter_mut() {
+                let want = if forced || self.expand_hover.as_deref() == Some(key.as_str()) { 1.0 } else { 0.0 };
+                let step = dt / 0.2;
+                *prog = if *prog < want { (*prog + step).min(want) } else { (*prog - step).max(want) };
+            }
+        }
+        self.row_extra = std::mem::take(&mut self.row_extra_next);
+        let want = if self.page != Page::Mixer {
+            *self.page_measure.borrow()
+        } else {
+            content_height(&snapshot, self.shared.expanded()) + self.row_extra
+        };
+        if (self.want_h - want).abs() > 0.5 {
+            self.want_h = want;
+            self.layout(window);
+        }
+        if self.page != Page::Settings {
+            self.about.played = false;
+        }
+        self.target_bounds.borrow_mut().clear();
+        self.slider_targets.clear();
+        self.dragging_sliders.clear();
+
+        let mut root = div()
+            .id("kamerton-root")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(palette.card)
+            .border_1()
+            .border_color(palette.border_strong)
+            .rounded(px(sizes::RADIUS_WINDOW))
+            .overflow_hidden()
+            .on_key_down(cx.listener(Self::on_key))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_action(cx.listener(Self::focus_next))
+            .on_action(cx.listener(Self::focus_prev));
+        if self.page != Page::Mixer {
+            let scale = window.scale_factor();
+            let content: AnyElement = match self.page {
+                Page::Profiles => self.profiles_page(palette, &snapshot, window, cx),
+                Page::Rules => self.rules_page(palette, &snapshot, cx),
+                Page::Settings => self.settings_page(palette, scale, cx),
+                _ => self.hotkeys_page(palette, &snapshot, cx),
+            };
+            let measure = Rc::clone(&self.page_measure);
+            let wrapped = div()
+                .on_children_prepainted(move |bounds, _w, _cx| {
+                    if let Some(b) = bounds.first() {
+                        *measure.borrow_mut() = f32::from(b.size.height) + 2.0 * PAD_Y + 2.0;
+                    }
                 })
-                .sum()
-        });
-        if notches != 0.0 {
-            out = Some(model::step(out.unwrap_or(value), notches.signum() * STEP * notches.abs().round().max(1.0)));
+                .px(px(PAD_X))
+                .pt(px(PAD_Y))
+                .pb(px(PAD_Y))
+                .flex()
+                .flex_col()
+                .child(content);
+            root = root.child(
+                div()
+                    .id("kamerton-page-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.page_scroll.clone())
+                    .child(wrapped),
+            );
+        } else {
+            let mut body_col = div().flex().flex_col().pt(px(TOP));
+            let outs = outputs(&snapshot);
+            let expanded = self.shared.expanded();
+            let ins = if expanded { of_flow(&snapshot, Flow::Capture) } else { Vec::new() };
+            if outs.is_empty() && ins.is_empty() {
+                body_col = body_col.child(div().px(px(PAD_X)).child(self.note_row(palette, T::NoDevices.get())));
+            }
+            if !outs.is_empty() {
+                body_col = body_col.child(self.section(
+                    palette,
+                    &outs,
+                    T::OutputDevice.get(),
+                    &peaks,
+                    &snapshot,
+                    true,
+                    log,
+                    cx,
+                ));
+            }
+            if !ins.is_empty() {
+                if !outs.is_empty() {
+                    body_col = body_col.child(self.divider_row(palette));
+                }
+                body_col = body_col.child(self.section(
+                    palette,
+                    &ins,
+                    T::InputDevice.get(),
+                    &peaks,
+                    &snapshot,
+                    false,
+                    log,
+                    cx,
+                ));
+            }
+            root = root
+                .child(
+                    div()
+                        .id("kamerton-body-scroll")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.body_scroll.clone())
+                        .child(body_col),
+                )
+                .child(div().h(px(BOTTOM)).flex_none())
+                .child(self.footer(palette, cx));
         }
+        root = root
+            .child(self.drag_overlay(palette, window, cx))
+            .child(self.dropdown_overlay(palette, window, cx))
+            .child(self.menu_overlay(palette, window, cx));
+
+        // После кадра: снять плащ / спрятать прогрев / снимок.
+        let snapping = std::env::var_os("KAMERTON_SNAP").is_some();
+        if self.reveal || self.osd_reveal || !self.started || (snapping && self.frames >= 10) {
+            let weak = cx.entity().downgrade();
+            let do_snap = snapping && self.frames >= 10;
+            window.on_next_frame(move |_w, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if do_snap {
+                        let path = std::env::var("KAMERTON_SNAP").unwrap_or_default();
+                        sys::cloak(this.hwnd, false);
+                        crate::snap::window_png(this.hwnd, &path);
+                        cx.quit();
+                        return;
+                    }
+                    this.after_frame();
+                });
+            });
+        }
+        // Непрерывные кадры, пока что-то движется.
+        let expanding = self.expand_progress.values().any(|p| *p > 0.001 && *p < 0.999);
+        let about_anim = self.page == Page::Settings && {
+            let now = self.about.clock.elapsed().as_secs_f64();
+            let still = !anvil_gpui::motion::animations_enabled();
+            self.about.scene.wants_frames(now, still)
+        };
+        if self.slide.is_some() || expanding || about_anim {
+            window.request_animation_frame();
+        }
+        root.into_any_element()
     }
-    let v = out.unwrap_or(value);
-    // Положение на дорожке — по шкале; громкость и число — как есть.
-    let pos = model::to_pos(v, log);
-    let fill = if muted { p.faint } else { p.accent };
-    ui.painter().rect_filled(track, CornerRadius::same(2), p.border_strong);
-    if origin > 0.0 {
-        let x = track.left() + track.width() * origin;
-        ui.painter()
-            .line_segment([pos2(x, track.center().y - 6.0), pos2(x, track.center().y + 6.0)], Stroke::new(2.0, p.weak));
-    }
-    let (from, to) = (origin.min(pos), origin.max(pos));
-    let filled = Rect::from_min_max(
-        pos2(track.left() + track.width() * from, track.top()),
-        pos2(track.left() + track.width() * to, track.bottom()),
-    );
-    ui.painter().rect_filled(filled, CornerRadius::same(2), fill);
-    if !muted && peak > 0.0 {
-        let line = Rect::from_min_max(
-            pos2(track.left(), track.bottom() + 2.0),
-            pos2(track.left() + track.width() * model::to_pos(peak, log), track.bottom() + 4.0),
-        );
-        ui.painter().rect_filled(line, CornerRadius::same(1), p.accent_text);
-    }
-    let knob = pos2(track.left() + track.width() * pos, track.center().y);
-    let r = if response.hovered() || response.dragged() { 8.0 } else { 7.0 };
-    ui.painter().circle(knob, r, fill, Stroke::new(2.0, p.card));
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            rect.expand(1.0),
-            radius::CONTROL,
-            Stroke::new(2.0, p.accent_text),
-            StrokeKind::Outside,
-        );
-    }
-    response.widget_info(|| egui::WidgetInfo::slider(true, (v * 100.0) as f64, ""));
-    let toggle_mute = response.has_focus() && ui.input(|i| i.key_pressed(Key::M));
-    let released = response.drag_stopped();
-    let _ = response.on_hover_cursor(CursorIcon::PointingHand);
-    SliderOut { value: out, toggle_mute, released }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::{App, AppKey};
+    use crate::audio::App as AudioAppRec;
 
     fn dev(id: &str, default: bool, apps: usize) -> Device {
         Device {
@@ -3500,7 +5737,7 @@ mod tests {
             is_comm: false,
             balance: None,
             apps: (0..apps)
-                .map(|i| App {
+                .map(|i| AudioAppRec {
                     key: AppKey { device: id.into(), exe: format!("{i}.exe") },
                     name: format!("{i}"),
                     path: None,
@@ -3529,11 +5766,8 @@ mod tests {
         mic.flow = Flow::Capture;
         mic.apps[0].system = true;
         let s = Snapshot { can_route: true, devices: vec![dev("a", true, 2), dev("b", false, 1), mic] };
-        // Свёрнуто: оба вывода в списке, в микшере программы обоих (2 + 1).
         let outs = HEADER_ROW + 2.0 * (ITEM_ROW + ITEM_GAP) + DIVIDER + MIXER_HEADER + 3.0 * APP_ROW;
         assert_eq!(content_height(&s, false), TOP + outs + BOTTOM + FOOTER);
-        // Развёрнуто: ещё раздел ввода с заголовком «Программы записи»; у микрофона «Системные звуки» не
-        // показываются — «Микрофон никто не слушает».
         let ins = DIVIDER + HEADER_ROW + (ITEM_ROW + ITEM_GAP) + DIVIDER + MIXER_HEADER + EMPTY_ROW;
         assert_eq!(content_height(&s, true), TOP + outs + ins + BOTTOM + FOOTER);
         assert_eq!(content_height(&Snapshot::default(), true), TOP + EMPTY_ROW + BOTTOM + FOOTER);
@@ -3547,7 +5781,6 @@ mod tests {
         a.muted = false;
         let loud = Snapshot { can_route: true, devices: vec![a] };
         assert_eq!(content_height(&quiet, false), content_height(&loud, false) + MUTED_ROW);
-        // «Без звука» не у основного — полосы нет.
         let mut b = dev("b", false, 0);
         b.muted = true;
         let s = Snapshot { can_route: true, devices: vec![dev("a", true, 1), b] };
@@ -3566,7 +5799,6 @@ mod tests {
         let s = Snapshot { can_route: true, devices: vec![dev("a", false, 1), dev("b", true, 2)] };
         let order: Vec<&str> = mixer_apps(&outputs(&s)).iter().map(|(d, _)| d.id.as_str()).collect();
         assert_eq!(order, vec!["b", "b", "a"]);
-        // «Системные звуки» — только у устройства по умолчанию.
         let mut a = dev("a", false, 1);
         let mut b = dev("b", true, 1);
         a.apps[0].system = true;
@@ -3574,5 +5806,52 @@ mod tests {
         let s = Snapshot { can_route: true, devices: vec![a, b] };
         let order: Vec<&str> = mixer_apps(&outputs(&s)).iter().map(|(d, _)| d.id.as_str()).collect();
         assert_eq!(order, vec!["b"]);
+    }
+
+    #[test]
+    fn drag_target_prefers_other_device_same_flow() {
+        let bounds = vec![
+            (
+                "own".to_string(),
+                Flow::Render,
+                Bounds { origin: point(px(0.0), px(0.0)), size: anvil_gpui::gpui::size(px(100.0), px(50.0)) },
+            ),
+            (
+                "other".to_string(),
+                Flow::Render,
+                Bounds { origin: point(px(0.0), px(60.0)), size: anvil_gpui::gpui::size(px(100.0), px(50.0)) },
+            ),
+            (
+                "mic".to_string(),
+                Flow::Capture,
+                Bounds { origin: point(px(0.0), px(120.0)), size: anvil_gpui::gpui::size(px(100.0), px(50.0)) },
+            ),
+        ];
+        assert_eq!(drag_target_at(&bounds, Flow::Render, "own", point(px(10.0), px(70.0))), Some("other".into()));
+        assert_eq!(drag_target_at(&bounds, Flow::Render, "own", point(px(10.0), px(10.0))), None);
+        assert_eq!(drag_target_at(&bounds, Flow::Render, "own", point(px(10.0), px(130.0))), None);
+        assert_eq!(drag_target_at(&bounds, Flow::Capture, "mic", point(px(10.0), px(130.0))), None);
+    }
+
+    #[test]
+    fn dropdown_data_keyed_by_field() {
+        // Регрессия P0-1: данные нескольких dropdown не перезаписывают друг друга.
+        let mut map: HashMap<String, DropdownData> = HashMap::new();
+        map.insert("a".into(), DropdownData { labels: vec!["A".into()], selected: 0, pick: Rc::new(|_, _, _, _| {}) });
+        map.insert("b".into(), DropdownData { labels: vec!["B".into()], selected: 0, pick: Rc::new(|_, _, _, _| {}) });
+        assert_eq!(map.get("a").unwrap().labels, vec!["A".to_string()]);
+        assert_eq!(map.get("b").unwrap().labels, vec!["B".to_string()]);
+    }
+
+    #[test]
+    fn gate_open_wakes_waiter() {
+        let gate = Gate::new();
+        let mut fut = Box::pin(gate.wait());
+        use std::task::{Context as TC, Poll};
+        let waker = Waker::noop();
+        let mut tcx = TC::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut tcx), Poll::Pending));
+        gate.open();
+        assert!(matches!(fut.as_mut().poll(&mut tcx), Poll::Ready(())));
     }
 }

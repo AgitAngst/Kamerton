@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use anvil_ui::motion::machine::{Presenter, Scene, Show};
+use anvil_gpui::motion::machine::{Presenter, Scene, Show};
 
 use crate::audio::{Control, Event, Flow, Roles, Snapshot, Target, model};
 use crate::config::{IconColor, TrayIcon};
@@ -711,7 +711,7 @@ impl Scene for View<'_> {
 
 /// «Меньше движения» — флаг Windows «Показывать анимацию».
 fn still() -> bool {
-    !anvil_ui::motion::animations_enabled()
+    !anvil_gpui::motion::animations_enabled()
 }
 
 /// Передать сценам устройство вывода по умолчанию; вернуть подсказку значка.

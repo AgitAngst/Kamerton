@@ -49,9 +49,24 @@ fn claim(name: PCWSTR) -> Option<HANDLE> {
     claimed(h)
 }
 
+/// Суффикс имени для изолированных проверок (`KAMERTON_INSTANCE_SUFFIX`): второй экземпляр
+/// на том же ПК рядом с запущенным у владельца. Без переменной имя обычное.
+pub fn instance_suffix() -> String {
+    match std::env::var("KAMERTON_INSTANCE_SUFFIX") {
+        Ok(s) if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => s,
+        _ => String::new(),
+    }
+}
+
 /// Захватить «Kamerton уже запущен». `None` — уже запущен другой экземпляр. Дескриптор держать до выхода.
 pub fn single_instance() -> Option<HANDLE> {
-    claim(w!("Local\\Kamerton"))
+    let suffix = instance_suffix();
+    if suffix.is_empty() {
+        claim(w!("Local\\Kamerton"))
+    } else {
+        let name = wide(&format!("Local\\Kamerton-{suffix}"));
+        claim(PCWSTR(name.as_ptr()))
+    }
 }
 
 /// Release-сборка — без своей консоли: для консольных ключей подключаемся к консоли родителя.
@@ -232,6 +247,8 @@ pub fn place_normal(raw: isize, r: [i32; 4]) {
 
 /// Подогнать окно под размер содержимого `[ширина, высота]` (физические пиксели клиентской части):
 /// не больше рабочей области монитора; `keep_on_screen` — сдвинуть, чтобы окно не вылезало за край.
+/// С GPUI размер ставит `Window::resize`; функция осталась для совместимости и ручных вызовов.
+#[allow(dead_code)]
 pub fn fit_client(raw: isize, client: [i32; 2], keep_on_screen: bool) {
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
     let Some(win) = window_rect(raw) else { return };

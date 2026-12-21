@@ -1,6 +1,7 @@
-// Значки окна: значок программы из её exe и «динамик», нарисованный линиями в сетке 24 × 24 набора.
+// Значки окна: значок программы из её exe и свои значки линиями в сетке 24 × 24 набора
+// («динамик» и «наружу»/клавиатура есть в наборе GPUI; устройства и «правила» рисуем сами).
 
-use eframe::egui::{Color32, Painter, Pos2, Rect, Stroke, pos2};
+use anvil_gpui::gpui::{Canvas, Hsla, PathBuilder, Styled, point, px};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject,
     GetDIBits, GetObjectW, HGDIOBJ,
@@ -94,79 +95,82 @@ unsafe fn icon_pixels(info: SHFILEINFOW) -> Option<(usize, usize, Vec<u8>)> {
     }
 }
 
-/// «Динамик» в сетке 24 × 24: корпус, раструб и волны по уровню (0..1); `muted` — крест вместо волн.
-pub fn speaker(painter: &Painter, rect: Rect, color: Color32, level: f32, muted: bool) {
-    let s = rect.width() / 24.0;
-    let p = |x: f32, y: f32| -> Pos2 { pos2(rect.left() + x * s, rect.top() + y * s) };
-    let stroke = Stroke::new((1.7 * s).max(1.2), color);
-    let body = vec![p(3.0, 9.0), p(7.0, 9.0), p(12.0, 5.0), p(12.0, 19.0), p(7.0, 15.0), p(3.0, 15.0)];
-    painter.add(eframe::egui::Shape::closed_line(body, stroke));
-    if muted {
-        painter.line_segment([p(15.5, 9.5), p(20.5, 14.5)], stroke);
-        painter.line_segment([p(20.5, 9.5), p(15.5, 14.5)], stroke);
-        return;
-    }
-    let waves = if level <= 0.0 {
-        0
-    } else if level <= 0.33 {
-        1
-    } else if level <= 0.66 {
-        2
-    } else {
-        3
-    };
-    for i in 0..3 {
-        let r = 3.5 + i as f32 * 3.0;
-        let center = p(12.0, 12.0);
-        // Волны выше текущей громкости — бледным контуром.
-        let stroke = if i < waves { stroke } else { Stroke::new(stroke.width, color.gamma_multiply(0.22)) };
-        let points: Vec<Pos2> = (0..=12)
-            .map(|k| {
-                let a = -0.9 + 1.8 * k as f32 / 12.0;
-                pos2(center.x + (r * s) * a.cos(), center.y + (r * s) * a.sin())
-            })
-            .collect();
-        painter.add(eframe::egui::Shape::line(points, stroke));
-    }
+/// Линия в сетке 24 × 24: точки и замкнута ли.
+type Polyline = (Vec<(f32, f32)>, bool);
+
+fn circle_points(cx: f32, cy: f32, r: f32, steps: usize) -> Vec<(f32, f32)> {
+    (0..=steps)
+        .map(|k| {
+            let a = std::f32::consts::TAU * k as f32 / steps as f32;
+            (cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect()
 }
 
-/// «Правила» в сетке 24 × 24: три дорожки с ручками на разных местах.
-pub fn rules(painter: &Painter, rect: Rect, color: Color32) {
-    let s = rect.width() / 24.0;
-    let p = |x: f32, y: f32| -> Pos2 { pos2(rect.left() + x * s, rect.top() + y * s) };
-    let stroke = Stroke::new((1.7 * s).max(1.2), color);
-    for (y, knob) in [(6.0, 15.0), (12.0, 8.0), (18.0, 17.0)] {
-        painter.line_segment([p(3.5, y), p(20.5, y)], stroke);
-        painter.circle(p(knob, y), 2.6 * s, Color32::TRANSPARENT, stroke);
-    }
+fn arc_points(cx: f32, cy: f32, r: f32, from: f32, to: f32, steps: usize) -> Vec<(f32, f32)> {
+    (0..=steps)
+        .map(|k| {
+            let a = from + (to - from) * k as f32 / steps as f32;
+            (cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect()
 }
 
-/// «Наружу» в сетке 24 × 24: рамка со стрелкой из угла — ссылка открывает другое окно (Параметры Windows).
-pub fn external(painter: &Painter, rect: Rect, color: Color32) {
-    let s = rect.width() / 24.0;
-    let p = |x: f32, y: f32| -> Pos2 { pos2(rect.left() + x * s, rect.top() + y * s) };
-    let stroke = Stroke::new((2.0 * s).max(1.2), color);
-    painter.add(eframe::egui::Shape::line(vec![p(14.0, 4.0), p(20.0, 4.0), p(20.0, 10.0)], stroke));
-    painter.line_segment([p(20.0, 4.0), p(11.0, 13.0)], stroke);
-    let frame = vec![p(18.0, 14.0), p(18.0, 20.0), p(4.0, 20.0), p(4.0, 6.0), p(10.0, 6.0)];
-    painter.add(eframe::egui::Shape::line(frame, stroke));
+fn rrect_points(x0: f32, y0: f32, x1: f32, y1: f32, round: f32) -> Vec<(f32, f32)> {
+    // Скруглённый прямоугольник одним контуром (дуги углов по 6 отрезков).
+    let r = round.min((x1 - x0).min(y1 - y0) / 2.0).max(0.0);
+    let mut pts = Vec::new();
+    let corners = [
+        (x1 - r, y0 + r, -std::f32::consts::FRAC_PI_2, 0.0),
+        (x1 - r, y1 - r, 0.0, std::f32::consts::FRAC_PI_2),
+        (x0 + r, y1 - r, std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+        (x0 + r, y0 + r, std::f32::consts::PI, 1.5 * std::f32::consts::PI),
+    ];
+    for (i, (cx, cy, a0, a1)) in corners.iter().enumerate() {
+        let arc = arc_points(*cx, *cy, r, *a0, *a1, 6);
+        if i == 0 {
+            pts.extend(arc);
+        } else {
+            pts.extend(arc.into_iter().skip(1));
+        }
+    }
+    pts
 }
 
-/// Клавиатура в сетке 24 × 24: корпус, ряд клавиш и пробел — вход на страницу сочетаний.
-pub fn keyboard(painter: &Painter, rect: Rect, color: Color32) {
-    let s = rect.width() / 24.0;
-    let p = |x: f32, y: f32| -> Pos2 { pos2(rect.left() + x * s, rect.top() + y * s) };
-    let stroke = Stroke::new((1.6 * s).max(1.2), color);
-    painter.rect_stroke(
-        Rect::from_min_max(p(2.0, 6.0), p(22.0, 18.0)),
-        eframe::egui::CornerRadius::same((2.0 * s) as u8),
-        stroke,
-        eframe::egui::StrokeKind::Middle,
-    );
-    for x in [6.0, 10.0, 14.0, 18.0] {
-        painter.circle_filled(p(x, 10.0), 0.9 * s, color);
-    }
-    painter.line_segment([p(7.0, 14.0), p(17.0, 14.0)], stroke);
+/// Элемент-значок из линий в сетке 24 × 24 заданного размера и толщины (`width` — в сетке).
+pub fn line_icon(size: f32, color: Hsla, width: f32, lines: Vec<Polyline>) -> Canvas<()> {
+    anvil_gpui::gpui::canvas(
+        move |_, _, _| (),
+        move |bounds, _window, window, _cx| {
+            let side = f32::from(bounds.size.width).min(f32::from(bounds.size.height));
+            let scale = side / 24.0;
+            let origin = bounds.center() - point(px(12.0 * scale), px(12.0 * scale));
+            let at = |x: f32, y: f32| origin + point(px(x * scale), px(y * scale));
+            let stroke = px((width * scale).max(1.2));
+            for (points, closed) in &lines {
+                if points.len() < 2 {
+                    continue;
+                }
+                let mut builder = PathBuilder::stroke(stroke);
+                builder.move_to(at(points[0].0, points[0].1));
+                for &(x, y) in &points[1..] {
+                    builder.line_to(at(x, y));
+                }
+                if *closed {
+                    builder.close();
+                }
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
+    .size(px(size))
+}
+
+/// «Динамик»: волны по уровню из набора; крест у «без звука».
+pub fn speaker(size: f32, color: Hsla, level: f32, muted: bool) -> Canvas<()> {
+    anvil_gpui::icons::speaker(px(size), color, level, muted)
 }
 
 /// Вид устройства для значка в списке — по имени, которое дала Windows.
@@ -193,51 +197,40 @@ pub fn device_kind(name: &str, capture: bool) -> DeviceKind {
 }
 
 /// Значок устройства линиями в сетке 24 × 24: колонка, наушники, монитор, микрофон.
-pub fn device(painter: &Painter, rect: Rect, color: Color32, kind: DeviceKind) {
-    let s = rect.width() / 24.0;
-    let p = |x: f32, y: f32| -> Pos2 { pos2(rect.left() + x * s, rect.top() + y * s) };
-    let stroke = Stroke::new((1.6 * s).max(1.2), color);
-    let r = |x0: f32, y0: f32, x1: f32, y1: f32, round: f32| {
-        painter.rect_stroke(
-            Rect::from_min_max(p(x0, y0), p(x1, y1)),
-            eframe::egui::CornerRadius::same((round * s) as u8),
-            stroke,
-            eframe::egui::StrokeKind::Middle,
-        );
+pub fn device(size: f32, color: Hsla, kind: DeviceKind) -> Canvas<()> {
+    let lines = match kind {
+        DeviceKind::Speakers => vec![
+            (rrect_points(5.0, 2.0, 19.0, 22.0, 2.5), true),
+            (circle_points(12.0, 7.0, 1.4, 24), true),
+            (circle_points(12.0, 15.0, 4.0, 36), true),
+        ],
+        DeviceKind::Headphones => vec![
+            (arc_points(12.0, 13.0, 8.0, std::f32::consts::PI, 2.0 * std::f32::consts::PI, 16), false),
+            (rrect_points(3.0, 14.0, 7.0, 20.0, 1.5), true),
+            (rrect_points(17.0, 14.0, 21.0, 20.0, 1.5), true),
+        ],
+        DeviceKind::Display => vec![
+            (rrect_points(3.0, 4.0, 21.0, 16.0, 2.0), true),
+            (vec![(9.0, 20.0), (15.0, 20.0)], false),
+            (vec![(12.0, 16.0), (12.0, 20.0)], false),
+        ],
+        DeviceKind::Mic => vec![
+            (rrect_points(9.0, 3.0, 15.0, 14.0, 3.0), true),
+            (arc_points(12.0, 11.0, 6.0, 0.0, std::f32::consts::PI, 16), false),
+            (vec![(12.0, 17.0), (12.0, 21.0)], false),
+        ],
     };
-    let arc = |cx: f32, cy: f32, rad: f32, from: f32, to: f32| {
-        let pts: Vec<Pos2> = (0..=16)
-            .map(|k| {
-                let a = from + (to - from) * k as f32 / 16.0;
-                let c = p(cx, cy);
-                pos2(c.x + rad * s * a.cos(), c.y + rad * s * a.sin())
-            })
-            .collect();
-        painter.add(eframe::egui::Shape::line(pts, stroke));
-    };
-    match kind {
-        DeviceKind::Speakers => {
-            // Корпус по центру сетки (5…19 × 2…22), верхний динамик и нижний на одной оси x = 12.
-            r(5.0, 2.0, 19.0, 22.0, 2.5);
-            painter.circle_stroke(p(12.0, 7.0), 1.4 * s, stroke);
-            painter.circle_stroke(p(12.0, 15.0), 4.0 * s, stroke);
-        }
-        DeviceKind::Headphones => {
-            arc(12.0, 13.0, 8.0, std::f32::consts::PI, 2.0 * std::f32::consts::PI);
-            r(3.0, 14.0, 7.0, 20.0, 1.5);
-            r(17.0, 14.0, 21.0, 20.0, 1.5);
-        }
-        DeviceKind::Display => {
-            r(3.0, 4.0, 21.0, 16.0, 2.0);
-            painter.line_segment([p(9.0, 20.0), p(15.0, 20.0)], stroke);
-            painter.line_segment([p(12.0, 16.0), p(12.0, 20.0)], stroke);
-        }
-        DeviceKind::Mic => {
-            r(9.0, 3.0, 15.0, 14.0, 3.0);
-            arc(12.0, 11.0, 6.0, 0.0, std::f32::consts::PI);
-            painter.line_segment([p(12.0, 17.0), p(12.0, 21.0)], stroke);
-        }
+    line_icon(size, color, 1.6, lines)
+}
+
+/// «Правила» в сетке 24 × 24: три дорожки с ручками на разных местах.
+pub fn rules(size: f32, color: Hsla) -> Canvas<()> {
+    let mut lines = Vec::new();
+    for (y, knob) in [(6.0, 15.0), (12.0, 8.0), (18.0, 17.0)] {
+        lines.push((vec![(3.5, y), (20.5, y)], false));
+        lines.push((circle_points(knob, y, 2.6, 24), true));
     }
+    line_icon(size, color, 1.7, lines)
 }
 
 #[cfg(test)]

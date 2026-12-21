@@ -10,10 +10,10 @@ cargo build -j 4
 
 Программа — `target\debug\kamerton.exe` (с консолью для журналов) или `target\release\kamerton.exe`
 (`cargo build --release -j 4`; без своей консоли, консольные ключи подключаются к консоли родителя).
-Окно рисует крейт набора `anvil-d3d` (свой цикл winit + egui-winit и рисовальщик egui на Direct3D 11; с 1.3.11, раньше
-своя копия `src/shell.rs` и `src/d3d.rs`); eframe в программе только ради типов egui для набора anvil-ui. Замер 22.10.2026, своя
-память окна: D3D11 ~26 МБ, OpenGL через eframe ~110 МБ, wgpu 430–560 МБ. После перехода на крейт (25.10.2026, release, трей с
-открытым окном через 9 с): рабочий набор 42 МБ, личная память 26 МБ — как до перехода.
+Окно рисует GPUI: крейт набора `anvil-gpui` (тег `gpui-kit-v0.2.0`, GPUI 0.3.0; с 1.5.0, раньше окно было на egui
+через крейт `anvil-d3d`). Тулчейн закреплён `rust-toolchain.toml` (1.100.1 — минимум для GPUI 0.3.0). Сравнение
+release-сборок egui 1.4.1 и GPUI 1.5.0 на этом ПК (запуск, тёплое открытие из трея, CPU, RAM, GPU) —
+`scripts/compare-gpui.py`, итоги: `kamerton-scratch/reports/gpui.md`.
 
 ## Проверки
 

@@ -628,10 +628,17 @@ mod server {
     }
 }
 
+/// Имя канала с изолированным суффиксом (`KAMERTON_INSTANCE_SUFFIX`), если задан.
+pub fn pipe_name() -> String {
+    let suffix = crate::sys::instance_suffix();
+    if suffix.is_empty() { PIPE_NAME.to_string() } else { format!("{PIPE_NAME}-{suffix}") }
+}
+
 /// Запустить поток канала.
 pub fn start(control: Control, shared: Arc<Shared>) {
     let host: server::SharedHost = Arc::new(Tray { control, shared });
-    let _ = std::thread::Builder::new().name("ipc".into()).spawn(move || server::run(PIPE_NAME, host));
+    let name = pipe_name();
+    let _ = std::thread::Builder::new().name("ipc".into()).spawn(move || server::run(&name, host));
 }
 
 #[cfg(test)]

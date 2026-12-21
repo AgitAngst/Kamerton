@@ -693,6 +693,9 @@ pub struct FlyoutView {
     last_frame: Instant,
     /// Подписка на активацию окна (потеря фокуса закрывает окно щелчка).
     _activation: Option<Subscription>,
+    /// Корневому div уже дали фокус в этом открытии (иначе GPUI без сфокусированного
+    /// элемента не доводит клавиши до корневого обработчика — Esc сразу после открытия мёртв).
+    root_focus_done: bool,
     /// Задачи вида (пробуждение и таймер перерисовки), держать живыми.
     tasks: Vec<anvil_gpui::gpui::Task<()>>,
     tasks_started: bool,
@@ -786,6 +789,7 @@ impl FlyoutView {
             mixer_scroll: ScrollHandle::new(),
             last_frame: Instant::now(),
             _activation: None,
+            root_focus_done: false,
             tasks: Vec::new(),
             tasks_started: false,
         }
@@ -981,6 +985,7 @@ impl FlyoutView {
         self.open_dropdown = None;
         self.drag = None;
         self.reveal = false;
+        self.root_focus_done = false;
         self.shared.close.store(false, Ordering::SeqCst);
         self.shared.hidden_at.store(sys::now_ms(), Ordering::SeqCst);
     }
@@ -1030,6 +1035,7 @@ impl FlyoutView {
             self.was_focused = false;
             self.frames = 0;
             self.reveal = true;
+            self.root_focus_done = false;
             let animate = self.shared.settings.lock().unwrap().animate;
             self.slide = (animate && anvil_gpui::motion::animations_enabled()).then(Instant::now);
             if let Ok(s) = self.control.snapshot() {
@@ -1419,6 +1425,9 @@ impl FlyoutView {
     }
 
     fn on_key(&mut self, event: &anvil_gpui::gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if std::env::var_os("KAMERTON_TRACE").is_some() {
+            eprintln!("trace: on_key key={} held={}", event.keystroke.key, event.is_held);
+        }
         if event.is_held {
             return;
         }
@@ -3148,6 +3157,11 @@ impl FlyoutView {
     }
 
     fn mixer_window_render(&mut self, window: &mut Window, cx: &mut Context<Self>, palette: Palette) -> AnyElement {
+        let root_focus = self.focus_for("root", cx);
+        if !self.root_focus_done {
+            self.root_focus_done = true;
+            window.focus(&root_focus, cx);
+        }
         self.follow_icon_color(window.is_window_active());
         let log = self.shared.settings.lock().unwrap().log_scale;
         let Ok(all) = self.control.snapshot() else { return div().size_full().bg(palette.bg).into_any_element() };
@@ -3196,6 +3210,7 @@ impl FlyoutView {
             .into_any_element();
         let root = div()
             .id("kamerton-mixer-root")
+            .track_focus(&root_focus)
             .relative()
             .size_full()
             .bg(palette.bg)
@@ -5769,8 +5784,15 @@ impl Render for FlyoutView {
         self.slider_targets.clear();
         self.dragging_sliders.clear();
 
+        if self.reveal && !self.root_focus_done {
+            self.root_focus_done = true;
+            let h = self.focus_for("root", cx);
+            window.focus(&h, cx);
+        }
+        let root_focus = self.focus_for("root", cx);
         let mut root = div()
             .id("kamerton-root")
+            .track_focus(&root_focus)
             .relative()
             .size_full()
             .flex()

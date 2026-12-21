@@ -186,70 +186,46 @@ fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> anvil
     move |_window, cx| cx.new(|_| TipView(text.clone())).into()
 }
 
-/// Металлические уголки основного окна и микшера: декоративные накладки по дуге скругления
-/// в четырёх углах (блик по середине полосы и затенённая внутренняя кромка; решение владельца,
-/// 21.12.2026). Один canvas поверх корня, но только в полосе ≤5 px от краёв и ≤26 px вдоль них —
-/// содержимое (отступы ≥16, шапка от y=10, строки списка ниже) не перекрывает, размер и hit-test
-/// не меняет (у canvas нет обработчиков мыши), кадров не прибавляет. В высоком контрасте — без
-/// декора. У плашки громкости уголков нет (она рисуется отдельным путём, сюда не попадает).
+/// Уголки основного окна и микшера: короткий серебристо-белый волосный блик по дуге
+/// каждого скругления — около 1 логического px толщиной и 9 px вдоль дуги (решение
+/// владельца, 21.12.2026: «очень тонкие и маленькие»; заливки, двойного контура и
+/// длинных плеч нет). Путь только штрихом и не замыкается — хорды с заливкой у GPUI
+/// Path не возникает. Один canvas поверх корня; содержимое (отступы ≥16) не перекрывает,
+/// размер и hit-test не меняет (у canvas нет обработчиков мыши), кадров не прибавляет.
+/// В высоком контрасте — без декора. У плашки громкости уголков нет (отдельный путь).
 fn corner_plates(palette: Palette) -> AnyElement {
     if crate::contrast::active() {
         return div().into_any_element();
     }
-    // Только цвета палитры набора: серебро — текст поверх фона с прозрачностью (в обеих темах
-    // блик читается на своей накладке, кромка — темнее её). В тёмной теме тело накладки —
-    // светло-серебристое (text с высокой прозрачностью поверх тёмного card), блик почти
-    // белый, кромка — тень фоном поверх серебра (решение владельца, 21.12.2026).
-    let (plate_c, glint_c, edge_c): (Hsla, Hsla, Hsla) = if palette.dark {
-        (palette.text.opacity(0.75).into(), palette.text.opacity(0.95).into(), palette.bg.opacity(0.50).into())
-    } else {
-        (palette.text.opacity(0.08).into(), palette.text.opacity(0.28).into(), palette.text.opacity(0.16).into())
-    };
+    // Только цвета палитры набора: серебристо-белый блик — text поверх фона с прозрачностью.
+    let glint_c: Hsla =
+        if palette.dark { palette.text.opacity(0.95).into() } else { palette.text.opacity(0.32).into() };
     canvas(
         move |_, _, _| (),
         move |bounds, _window, window, _cx| {
             let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
             let r = sizes::RADIUS_WINDOW;
-            // Точка левого-верхнего кадра (сторона 26) в углу окна (sx, sy).
+            // Точка левого-верхнего кадра в углу окна (sx, sy).
             let at = |x: f32, y: f32, sx: f32, sy: f32| {
                 point(px(if sx > 0.0 { x } else { w - x }), px(if sy > 0.0 { y } else { h - y }))
             };
+            // Радиус блика от центра дуги угла (r=12): 10.2 — на 1,8 px внутри кромки окна;
+            // размах по диагонали ±0,44 рад ≈ 9 px вдоль дуги, 6 отрезков.
+            let rad = r - 1.8;
+            let mid = -3.0 * std::f32::consts::FRAC_PI_4;
             for (sx, sy) in [(1.0f32, 1.0f32), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
-                // Накладка одним замкнутым контуром: внешняя дуга r=11.2, внутренняя r=7.4,
-                // плечи вдоль обоих краёв до 26 px (дуги по 6 отрезков, как в `icons`).
-                let mut fill = PathBuilder::fill();
-                fill.move_to(at(26.0, 0.8, sx, sy));
-                fill.line_to(at(r, 0.8, sx, sy));
-                for k in 1..=6 {
-                    let a = -std::f32::consts::FRAC_PI_2 - std::f32::consts::FRAC_PI_2 * k as f32 / 6.0;
-                    fill.line_to(at(r + 11.2 * a.cos(), r + 11.2 * a.sin(), sx, sy));
-                }
-                fill.line_to(at(0.8, 26.0, sx, sy));
-                fill.line_to(at(4.6, 26.0, sx, sy));
-                fill.line_to(at(4.6, r, sx, sy));
-                for k in 1..=6 {
-                    let a = std::f32::consts::PI - std::f32::consts::FRAC_PI_2 * k as f32 / 6.0;
-                    fill.line_to(at(r + 7.4 * a.cos(), r + 7.4 * a.sin(), sx, sy));
-                }
-                fill.line_to(at(26.0, 4.6, sx, sy));
-                fill.close();
-                if let Ok(path) = fill.build() {
-                    window.paint_path(path, plate_c);
-                }
-                // Блик по середине полосы (r=9.3) и затенённая внутренняя кромка (r=7.4).
-                for (rad, width, color) in [(9.3f32, 1.1f32, glint_c), (7.4, 1.0, edge_c)] {
-                    let dock = r - rad;
-                    let mut line = PathBuilder::stroke(px(width));
-                    line.move_to(at(25.0, dock, sx, sy));
-                    line.line_to(at(r, dock, sx, sy));
-                    for k in 1..=6 {
-                        let a = -std::f32::consts::FRAC_PI_2 - std::f32::consts::FRAC_PI_2 * k as f32 / 6.0;
-                        line.line_to(at(r + rad * a.cos(), r + rad * a.sin(), sx, sy));
+                let mut line = PathBuilder::stroke(px(1.0));
+                for k in 0..=6 {
+                    let a = mid - 0.44 + 0.88 * k as f32 / 6.0;
+                    let p = at(r + rad * a.cos(), r + rad * a.sin(), sx, sy);
+                    if k == 0 {
+                        line.move_to(p);
+                    } else {
+                        line.line_to(p);
                     }
-                    line.line_to(at(dock, 25.0, sx, sy));
-                    if let Ok(path) = line.build() {
-                        window.paint_path(path, color);
-                    }
+                }
+                if let Ok(path) = line.build() {
+                    window.paint_path(path, glint_c);
                 }
             }
         },

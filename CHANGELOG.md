@@ -21,14 +21,14 @@ Versions before 1.5.0 are on the GitHub Releases page (release notes of each tag
   next tray click instead of ignoring clicks forever.
   Numbers and method: `kamerton-scratch/reports/gpui-memory.md`,
   `scripts/profile-gpui-memory.py`.
-- Window corners (owner, 2026-12-21): the flyout and the mixer window got
-  decorative light-metal corner plates along the rounded-corner arc in all
-  four corners — a highlight along the middle of the band and a shaded inner
-  edge, inside the window outline and clear of the content. Window
+- Window corners (owner, 2026-12-21): a short silver-white hairline glint
+  (~1 logical px thick, ~9 px along the arc) at each rounded corner of the
+  flyout and the mixer window, right inside the corner edge. Window
   backgrounds are transparent now, so outside the arc the desktop shows
-  through instead of the white D3D `Opaque` corners. No plates on the volume
+  through instead of the white D3D `Opaque` corners. No glint on the volume
   OSD or in high-contrast mode. Verified on real windows over a solid
-  backing in both themes (`kamerton-scratch/gpui/profile/corners6/`).
+  backing in both themes, cropped strictly to the client area
+  (`kamerton-scratch/gpui/profile/corners8/`).
 
 ## 1.5.0 — 2026-12-21
 

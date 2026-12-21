@@ -152,7 +152,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", required=True)
     ap.add_argument("--label", default="run")
-    ap.add_argument("--out", default=r"E:\dev_personal\kamerton-scratch\gpui\profile")
+    ap.add_argument("--out", default=str(Path(__file__).resolve().parents[2] / "kamerton-scratch" / "gpui" / "profile"))
     ap.add_argument("--cycles", type=int, default=10)
     ap.add_argument("--pause-after-hide", type=float, default=20.0)
     ap.add_argument("--final-pause", type=float, default=20.0)

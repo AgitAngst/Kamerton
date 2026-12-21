@@ -787,7 +787,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--egui")
     ap.add_argument("--gpui")
-    ap.add_argument("--out", default=r"E:\dev_personal\kamerton-scratch\gpui\compare")
+    ap.add_argument("--out", default=str(Path(__file__).resolve().parents[2] / "kamerton-scratch" / "gpui" / "compare"))
     ap.add_argument("--repeats", type=int, default=7, help="snap повторов на сборку")
     ap.add_argument("--tray-repeats", type=int, default=3)
     ap.add_argument("--idle", type=int, default=10)

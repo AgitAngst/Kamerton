@@ -486,8 +486,6 @@ struct OsdPlace {
     x: i32,
     y: i32,
     h: i32,
-    ow: i32,
-    oh: i32,
     scale: f32,
     edge: Edge,
     slide: Option<Instant>,
@@ -582,7 +580,23 @@ struct MenuData {
 /// Обработчик выбора выпадающего списка: (вид, индекс, окно, контекст).
 type PickHandler = Rc<dyn Fn(&mut FlyoutView, usize, &mut Window, &mut Context<FlyoutView>) + 'static>;
 
+/// Клавиатурная активация контрола: (вид, окно, контекст).
+type Activation = Rc<dyn Fn(&mut FlyoutView, &mut Window, &mut Context<FlyoutView>) + 'static>;
+
+/// Ключ фокуса пункта выпадающего списка.
+fn dd_item_focus_key(dropdown: &str, idx: usize) -> String {
+    format!("dd-item:{dropdown}:{idx}")
+}
+
+/// Разобрать ключ фокуса пункта списка обратно.
+fn parse_dd_item_focus_key(key: &str) -> Option<(&str, usize)> {
+    let rest = key.strip_prefix("dd-item:")?;
+    let (dropdown, idx) = rest.rsplit_once(':')?;
+    Some((dropdown, idx.parse().ok()?))
+}
+
 /// Данные открытого выпадающего списка: строки, выбранная и действие выбора.
+#[derive(Clone)]
 struct DropdownData {
     labels: Vec<String>,
     selected: usize,
@@ -650,6 +664,8 @@ pub struct FlyoutView {
     osd_reveal: bool,
     /// Ручки фокуса по строковому ключу (живут весь показ вида).
     focus_map: HashMap<String, FocusHandle>,
+    /// Клавиатурная активация (Enter/Space) по ключу фокуса для своих div-контролов.
+    activators: HashMap<String, Activation>,
     slider_states: HashMap<String, SliderState>,
     /// Что было перетаскиваемым ползунком в прошлом кадре (для звука отпускания).
     dragging_sliders: Vec<String>,
@@ -749,6 +765,7 @@ impl FlyoutView {
             osd_at: None,
             osd_reveal: false,
             focus_map: HashMap::new(),
+            activators: HashMap::new(),
             slider_states: HashMap::new(),
             dragging_sliders: Vec::new(),
             slider_targets: HashMap::new(),
@@ -873,6 +890,15 @@ impl FlyoutView {
         let mut f = FlyoutView::make(audio, shared, gate, true, true, 0.0);
         f.icon_color = Some(color);
         f
+    }
+
+    /// Запомнить клавиатурную активацию контрола по его ключу фокуса.
+    fn register_activation(
+        &mut self,
+        key: &str,
+        f: impl Fn(&mut FlyoutView, &mut Window, &mut Context<FlyoutView>) + 'static,
+    ) {
+        self.activators.insert(key.to_string(), Rc::new(f));
     }
 
     /// Ручка фокуса по ключу: создаётся один раз и живёт в виде.
@@ -1419,6 +1445,34 @@ impl FlyoutView {
             cx.notify();
             return;
         }
+        // Enter/Space на сфокусированном своём контроле (dropdown, сегменты, кнопки-строки):
+        // kit-виджеты активируются сами, здесь — только зарегистрированные div-контролы.
+        if matches!(key, "enter" | "space") && !mods.control && !mods.alt {
+            let focused_key = window
+                .focused(cx)
+                .and_then(|focused| self.focus_map.iter().find(|(_, h)| **h == focused).map(|(k, _)| k.clone()));
+            let act = focused_key.as_ref().and_then(|k| self.activators.get(k).cloned());
+            // Пункт списка без зарегистрированной активации (кадр ещё не перестроил карту) —
+            // тот же выбор по разобранному ключу фокуса.
+            if act.is_none()
+                && let Some(map_key) = &focused_key
+                && let Some((dd_key, idx)) = parse_dd_item_focus_key(map_key)
+                && let Some(data) = self.dropdown_data.get(dd_key).cloned()
+            {
+                let pick = data.pick.clone();
+                pick(self, idx, window, cx);
+                self.open_dropdown = None;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if let Some(act) = act {
+                cx.stop_propagation();
+                act(self, window, cx);
+                cx.notify();
+                return;
+            }
+        }
         if self.open_dropdown.is_some() && key.eq_ignore_ascii_case("escape") {
             self.open_dropdown = None;
             cx.stop_propagation();
@@ -1471,8 +1525,11 @@ impl FlyoutView {
         if let Some(drag) = &mut self.drag {
             drag.pos = event.position;
             if event.pressed_button != Some(MouseButton::Left) {
-                // Отпустили кнопку вне окна: мышь пришла обратно без кнопки — завершаем по текущей позиции.
-                self.finish_drag_at(event.position, cx);
+                // Кнопку отпустили вне окна (мыши нет): перенос ОТМЕНЯЕТСЯ, а не завершается
+                // по точке повторного входа в окно (кейс C-04: drop мимо = отмена).
+                self.drag = None;
+                self.drag_over = None;
+                cx.notify();
             } else {
                 cx.notify();
             }
@@ -1542,6 +1599,13 @@ impl FlyoutView {
         let id = SharedString::from(format!("mute-{key}"));
         let hint: SharedString = if muted { T::Unmute.get().to_string() } else { T::Mute.get().to_string() }.into();
         let focus = self.focus_map.entry(format!("mute:{key}")).or_insert_with(|| tab_stop_handle(cx)).clone();
+        self.register_activation(&format!("mute:{key}"), {
+            let t = target.clone();
+            move |this, _w, cx| {
+                this.toggle_mute_target(&t);
+                cx.notify();
+            }
+        });
         let color = if muted { palette.warning } else { palette.weak };
         div()
             .id(ElementId::Name(id))
@@ -2007,6 +2071,13 @@ impl FlyoutView {
         edge.a *= 0.35;
         let dev_id = d.id.clone();
         let unmute_focus = self.focus_for(&format!("unmute:{dev_id}"), cx);
+        self.register_activation(&format!("unmute:{dev_id}"), {
+            let id = dev_id.clone();
+            move |this, _w, cx| {
+                let _ = this.control.set_muted(Target::Device(id.clone()), false);
+                cx.notify();
+            }
+        });
         div()
             .h(px(MUTED_ROW))
             .flex_none()
@@ -2141,6 +2212,9 @@ impl FlyoutView {
         let layers_focus = self.focus_for("footer-layers", cx);
         let toggle_focus = self.focus_for("footer-toggle", cx);
         let more_focus = self.focus_for("footer-more-settings", cx);
+        self.register_activation("footer-more-settings", |_this, _w, _cx| {
+            sys::open("ms-settings:sound");
+        });
         div()
             .h(px(FOOTER))
             .flex_none()
@@ -2197,6 +2271,13 @@ impl FlyoutView {
             .into_any_element()
     }
 
+    /// Переключить развёрнутость устройств ввода (клик и Enter/Space — одно ядро).
+    fn toggle_inputs(&mut self) {
+        let mut s = self.shared.settings.lock().unwrap();
+        s.expanded = !s.expanded;
+        s.save();
+    }
+
     fn inputs_toggle(
         &mut self,
         palette: Palette,
@@ -2204,6 +2285,10 @@ impl FlyoutView {
         focus: FocusHandle,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        self.register_activation("footer-toggle", |this, _w, cx| {
+            this.toggle_inputs();
+            cx.notify();
+        });
         let hint = if expanded { T::HideInputs.get() } else { T::ShowInputs.get() };
         div()
             .id("kamerton-inputs-toggle")
@@ -2233,11 +2318,7 @@ impl FlyoutView {
                     .element(px(14.0), if expanded { palette.text } else { palette.weak }),
             )
             .on_click(cx.listener(|this, _e: &anvil_gpui::gpui::ClickEvent, _w, cx| {
-                {
-                    let mut s = this.shared.settings.lock().unwrap();
-                    s.expanded = !s.expanded;
-                    s.save();
-                }
+                this.toggle_inputs();
                 cx.notify();
             }))
     }
@@ -2487,6 +2568,10 @@ impl FlyoutView {
         on_pick: impl Fn(&mut FlyoutView, usize, &mut Window, &mut Context<FlyoutView>) + 'static,
     ) -> AnyElement {
         let focus = self.focus_for(&format!("dropdown:{key}"), cx);
+        self.register_activation(&format!("dropdown:{key}"), {
+            let k = key.to_string();
+            move |this, _w, cx| this.toggle_dropdown(&k, cx)
+        });
         self.dropdown_data
             .insert(key.to_string(), DropdownData { labels: labels.clone(), selected, pick: Rc::new(on_pick) });
         let selected_text = labels.get(selected).cloned().unwrap_or_default();
@@ -2522,20 +2607,25 @@ impl FlyoutView {
             .on_click(cx.listener({
                 let key_owned = key.to_string();
                 move |this, _e: &anvil_gpui::gpui::ClickEvent, _w, cx| {
-                    if this.open_dropdown.as_deref() == Some(key_owned.as_str()) {
-                        this.open_dropdown = None;
-                    } else {
-                        this.open_dropdown = Some(key_owned.clone());
-                        if let Some(d) = this.dropdown_data.get(&key_owned) {
-                            let handle = this.dropdown_scrolls.entry(key_owned.clone()).or_default().clone();
-                            let off = (d.selected as f32 * 30.0 - 60.0).max(0.0);
-                            handle.set_offset(point(px(0.0), px(-off)));
-                        }
-                    }
-                    cx.notify();
+                    this.toggle_dropdown(&key_owned, cx);
                 }
             }));
         div().child(field).into_any_element()
+    }
+
+    /// Открыть/закрыть список поля (клик и Enter/Space — одно ядро).
+    fn toggle_dropdown(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.open_dropdown.as_deref() == Some(key) {
+            self.open_dropdown = None;
+        } else {
+            self.open_dropdown = Some(key.to_string());
+            if let Some(d) = self.dropdown_data.get(key) {
+                let handle = self.dropdown_scrolls.entry(key.to_string()).or_default().clone();
+                let off = (d.selected as f32 * 30.0 - 60.0).max(0.0);
+                handle.set_offset(point(px(0.0), px(-off)));
+            }
+        }
+        cx.notify();
     }
 
     fn dropdown_overlay(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -2564,7 +2654,15 @@ impl FlyoutView {
         for (i, label) in labels.iter().enumerate() {
             let is_sel = i == selected;
             let pick_c = Rc::clone(&pick);
-            let item_focus = self.focus_for(&format!("dd-item:{open_key}:{i}"), cx);
+            let item_focus = self.focus_for(&dd_item_focus_key(&open_key, i), cx);
+            self.register_activation(&dd_item_focus_key(&open_key, i), {
+                let pick_c = Rc::clone(&pick_c);
+                move |this, window, cx| {
+                    pick_c(this, i, window, cx);
+                    this.open_dropdown = None;
+                    cx.notify();
+                }
+            });
             list = list.child(
                 div()
                     .id(ElementId::Name(SharedString::from(format!("dropdown-item-{open_key}-{i}"))))
@@ -2711,6 +2809,14 @@ impl FlyoutView {
             };
             let value_c = *value;
             let label = text.clone();
+            self.register_activation(&format!("{id}-seg{i}"), {
+                let on_pick = Rc::clone(&on_pick);
+                move |this, window, cx| {
+                    if !is_sel {
+                        on_pick(this, value_c, window, cx);
+                    }
+                }
+            });
             segments = segments.child(
                 div()
                     .id(ElementId::Name(SharedString::from(format!("{id}-seg{i}"))))
@@ -3316,9 +3422,7 @@ impl FlyoutView {
                 sys::set_no_activate(self.hwnd, true);
                 sys::round_corners(self.hwnd, w, h, (sizes::RADIUS_WINDOW * s).round() as i32);
                 window.resize(anvil_gpui::gpui::size(px(OSD_W), px(h_logical)));
-                let (ow, oh) =
-                    sys::window_rect(self.hwnd).map(|r| (r.right - r.left, r.bottom - r.top)).unwrap_or((w, h));
-                let p = OsdPlace { x, y, h, ow, oh, scale: s, edge: spot.edge, slide: animate.then_some(now) };
+                let p = OsdPlace { x, y, h, scale: s, edge: spot.edge, slide: animate.then_some(now) };
                 self.osd_at = Some(p);
                 self.osd_reveal = true;
                 p
@@ -3335,9 +3439,17 @@ impl FlyoutView {
                 sliding = true;
             }
         }
+        // GPUI resize из рендера может отложиться/потеряться однажды — повторяем, пока
+        // viewport не станет плашечным (как placed-самолечение в layout()).
+        // Позицию двигаем без размера: move по устаревшему rect вернул бы огромный размер
+        // поверх асинхронного GPUI-resize (проверено трассой viewport).
+        let want_osd = anvil_gpui::gpui::size(px(OSD_W), px(h_logical));
+        if window.viewport_size() != want_osd {
+            window.resize(want_osd);
+        }
         if fresh || place.slide.is_some() {
             let dy = if place.edge == Edge::Top { -off } else { off };
-            sys::move_to(self.hwnd, place.x, place.y + dy, place.ow, place.oh);
+            sys::move_only(self.hwnd, place.x, place.y + dy);
         }
         if sliding {
             window.request_animation_frame();
@@ -3488,6 +3600,14 @@ impl FlyoutView {
             .into_any_element()
     }
 
+    /// «Поиграть» знаком в «О программе» (клик и Enter/Space — одно ядро).
+    fn play_about(&mut self) {
+        if anvil_gpui::motion::animations_enabled() {
+            let now = self.about.clock.elapsed().as_secs_f64();
+            self.about.scene.play(now);
+        }
+    }
+
     fn about_mark(
         &mut self,
         palette: Palette,
@@ -3514,6 +3634,10 @@ impl FlyoutView {
             }
         }
         let focus = self.focus_for("about-mark", cx);
+        self.register_activation("about-mark", |this, _w, cx| {
+            this.play_about();
+            cx.notify();
+        });
         let img_el: AnyElement = match &self.about.image {
             Some(image) => {
                 div().w(px(size)).h(px(size)).child(img(Arc::clone(image)).w(px(size)).h(px(size))).into_any_element()
@@ -3532,13 +3656,22 @@ impl FlyoutView {
             .aria_label("Kamerton".to_string())
             .child(img_el)
             .on_click(cx.listener(|this, _e: &anvil_gpui::gpui::ClickEvent, _w, cx| {
-                if anvil_gpui::motion::animations_enabled() {
-                    let now = this.about.clock.elapsed().as_secs_f64();
-                    this.about.scene.play(now);
-                }
+                this.play_about();
                 cx.notify();
             }))
             .into_any_element()
+    }
+
+    /// Пропустить эту версию обновления (клик и Enter/Space — одно ядро).
+    fn skip_this_version(&mut self, version: &str) {
+        {
+            let mut st = self.shared.settings.lock().unwrap();
+            st.skip_version = Some(version.to_string());
+            st.save();
+        }
+        if let Some(u) = crate::update::get() {
+            u.dismiss();
+        }
     }
 
     fn update_status_el(&self, palette: Palette, state: &anvil_update::State) -> AnyElement {
@@ -3639,6 +3772,13 @@ impl FlyoutView {
             {
                 let version = up.version.to_string();
                 let skip_focus = self.focus_for("skip-version", cx);
+                self.register_activation("skip-version", {
+                    let v = version.clone();
+                    move |this, _w, cx| {
+                        this.skip_this_version(&v);
+                        cx.notify();
+                    }
+                });
                 left = left.child(
                     div()
                         .id("kamerton-skip-version")
@@ -4146,6 +4286,16 @@ impl FlyoutView {
         let capturing = self.capture.as_ref() == Some(&slot);
         let taken = combo.is_some() && self.shared.hotkey_free.lock().unwrap().get(&slot.key()).copied() == Some(false);
         let focus = self.focus_for(&format!("hk:{}", slot.key()), cx);
+        self.register_activation(&format!("hk:{}", slot.key()), {
+            let slot_c = slot.clone();
+            move |this, window, cx| {
+                this.start_capture(slot_c.clone());
+                if let Some(h) = this.focus_map.get(&format!("hk:{}", slot_c.key())).cloned() {
+                    h.focus(window, cx);
+                }
+                cx.notify();
+            }
+        });
         let (text, semibold, color) = if capturing {
             (T::PressKeys.get().to_string(), false, palette.accent_text)
         } else if let Some(c) = combo {
@@ -4199,9 +4349,18 @@ impl FlyoutView {
         if combo.is_some() {
             let label = format!("{}: {name}", T::ClearHotkey.get());
             let slot_c = slot.clone();
+            let clear_focus = self.focus_for(&format!("hkclear:{}", slot.key()), cx);
+            self.register_activation(&format!("hkclear:{}", slot.key()), {
+                let slot_c = slot.clone();
+                move |this, _w, cx| {
+                    this.store_combo(slot_c.clone(), None);
+                    cx.notify();
+                }
+            });
             wrap = wrap.child(
                 div()
                     .id(ElementId::Name(SharedString::from(format!("hkclear-{}", slot.key()))))
+                    .track_focus(&clear_focus)
                     .absolute()
                     .right(px(0.0))
                     .top(px(0.0))
@@ -5523,6 +5682,26 @@ impl Render for FlyoutView {
         }
         if self.shared.state.load(Ordering::SeqCst) == OSD {
             let el = self.osd_render(palette, window, cx);
+            // Снимок OSD (`KAMERTON_PAGE=osd` + `KAMERTON_SNAP`): основной snap-триггер ниже
+            // недостижим (early return), а `frames` считается только в обычном окне — без этого
+            // OSD-снимок висел до внешнего тайм-аута (у демо `until` = час). Реальный таймер
+            // скрытия по `until` остаётся в `osd_render`/`hide_osd`.
+            let snapping = std::env::var_os("KAMERTON_SNAP").is_some();
+            if snapping {
+                self.frames += 1;
+                if self.frames >= 10 {
+                    let weak = cx.entity().downgrade();
+                    window.on_next_frame(move |_w, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            sys::cloak(this.hwnd, false);
+                            crate::snap::window_png(this.hwnd, &std::env::var("KAMERTON_SNAP").unwrap_or_default());
+                            cx.quit();
+                        });
+                    });
+                } else {
+                    window.request_animation_frame();
+                }
+            }
             if self.osd_reveal {
                 let weak = cx.entity().downgrade();
                 window.on_next_frame(move |_w, cx| {
@@ -5841,6 +6020,14 @@ mod tests {
         map.insert("b".into(), DropdownData { labels: vec!["B".into()], selected: 0, pick: Rc::new(|_, _, _, _| {}) });
         assert_eq!(map.get("a").unwrap().labels, vec!["A".to_string()]);
         assert_eq!(map.get("b").unwrap().labels, vec!["B".to_string()]);
+    }
+
+    #[test]
+    fn dd_item_focus_key_roundtrip() {
+        let key = dd_item_focus_key("rule-device-3", 17);
+        assert_eq!(parse_dd_item_focus_key(&key), Some(("rule-device-3", 17)));
+        assert_eq!(parse_dd_item_focus_key("dropdown:rule-device-3"), None);
+        assert_eq!(parse_dd_item_focus_key("dd-item:x"), None);
     }
 
     #[test]

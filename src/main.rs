@@ -200,7 +200,7 @@ fn popup_options(show: bool) -> WindowOptions {
         focus: false,
         show,
         is_resizable: false,
-        window_min_size: Some(size(px(flyout::WIDTH), px(200.0))),
+        // Без минимума: плашка уже окна (260×56) — GPUI иначе клампит программный resize.
         ..Default::default()
     }
 }

@@ -35,6 +35,7 @@ rules, night times) are mouse-driven, and the drag cursor does not switch to
 "grabbing" mid-drag.
 
 Both release builds were compared on the build PC with
-`scripts/compare-gpui.py` (launch, warm tray open, idle CPU/RAM, GPU counters,
-read-only functional checks); numbers and limits are in
-`kamerton-scratch/reports/gpui.md`.
+`scripts/compare-gpui.py` (launch, warm tray open, idle/open CPU and RAM,
+read-only functional checks; GPU counters had no per-process instances for
+the hidden tray, so GPU usage is reported as not measured there); numbers
+and limits are in `kamerton-scratch/reports/gpui.md`.

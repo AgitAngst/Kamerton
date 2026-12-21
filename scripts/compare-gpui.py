@@ -364,16 +364,18 @@ def memory_mb(pid):
         kernel32.CloseHandle(handle)
 
 
-def gpu_measure(pid, samples=3):
-    """GPU Local Usage своего pid: все сэмплы как есть (включая 0), инстансы — в отчёт."""
+def _gpu_counter(pid, counter, samples, scale, kind):
+    """Один счётчик по своему pid: итерация по НАБОРАМ (Get-Counter возвращает
+    PerformanceCounterSampleSet[], у каждого свой CounterSamples). Нет инстансов
+    своего pid ни в одном наборе -> unavailable с явной причиной, а не нули."""
     pat = "pid_%d_" % pid
-    cmd = ("$s=Get-Counter '\\GPU Process Memory(*)\\Local Usage' -SampleInterval 1 "
-           "-MaxSamples %d -ErrorAction Stop; foreach($x in $s.CounterSamples){ "
-           "$m=$x.CounterSamples | Where-Object { $_.InstanceName -like '%s*' }; "
-           "$v=($m | Measure-Object -Property CookedValue -Sum).Sum; "
-           "if($null -eq $v){$v=0}; Write-Output $v; "
-           "$m | ForEach-Object { Write-Output ('#inst '+$_.InstanceName) } }"
-           % (samples, pat))
+    cmd = ("$s=Get-Counter '%s' -SampleInterval 1 -MaxSamples %d -ErrorAction Stop; "
+           "foreach($set in $s){ "
+           "$m=@($set.CounterSamples | Where-Object { $_.InstanceName -match '^%s' }); "
+           "if($m.Count -eq 0){ Write-Output '#none' } else { "
+           "$v=($m | Measure-Object -Property CookedValue -Sum).Sum; Write-Output $v; "
+           "$m | ForEach-Object { Write-Output ('#inst '+$_.InstanceName) } } }"
+           % (counter, samples, pat))
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-Command", cmd],
                            capture_output=True, text=True, timeout=60)
@@ -381,19 +383,48 @@ def gpu_measure(pid, samples=3):
         return aggregate_gpu([], reason=f"powershell: {e}")
     if r.returncode != 0:
         return aggregate_gpu([], reason=(r.stderr or "Get-Counter failed")[-300:])
-    vals, insts = [], []
+    vals, insts, saw_none = [], [], False
     for line in (r.stdout or "").splitlines():
         line = line.strip()
-        if line.startswith("#inst "):
+        if line == "#none":
+            saw_none = True
+        elif line.startswith("#inst "):
             name = line[6:]
             if re.match(r"pid_%d_\d+(_|$)" % pid, name) and name not in insts:
                 insts.append(name)
         elif line:
             try:
-                vals.append(float(line) / 1e6)
+                vals.append(float(line) / scale)
             except ValueError:
                 pass
+    if not insts:
+        return aggregate_gpu([], reason=f"no instances for pid in {kind} counter"
+                             + (" (all samples #none)" if saw_none else ""))
     return aggregate_gpu(vals, instances=insts)
+
+
+def gpu_measure(pid, samples=3):
+    """GPU отдельно: память (Local Usage, MB) и нагрузка (Engine Utilization, %).
+    Нули внутри найденных инстансов — настоящие нули и сохраняются; нет инстансов — unavailable."""
+    return {
+        "memory": _gpu_counter(pid, "\\GPU Process Memory(*)\\Local Usage", samples, 1e6, "Local Usage"),
+        "engine": _gpu_counter(pid, "\\GPU Engine(*)\\Utilization Percentage", samples, 1.0, "Utilization Percentage"),
+    }
+
+
+def pid_running(pid):
+    """Жив ли процесс: GetExitCodeProcess == STILL_ACTIVE (259).
+    os.kill(pid, 0) на Windows завершённый процесс не отличает (проверено) — не использовать."""
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        code = wintypes.DWORD(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def stop_pid(pid, timeout=10):
@@ -402,18 +433,16 @@ def stop_pid(pid, timeout=10):
         user32.PostMessageW(hwnd, WM_CLOSE, None, None)
     deadline = time.time() + timeout
     while time.time() < deadline:
-        try:
-            os.kill(pid, 0)
-        except OSError:
+        if not pid_running(pid):
             return True
         time.sleep(0.1)
     subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=15)
-    time.sleep(0.5)
-    try:
-        os.kill(pid, 0)
-        return False
-    except OSError:
-        return True
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if not pid_running(pid):
+            return True
+        time.sleep(0.1)
+    return False
 
 
 # ---------- изоляция ----------
@@ -658,8 +687,9 @@ def aggregate_tray(runs):
         "open_private_mb": col(lambda r: (r.get("open_window") or {}).get("private_mb")),
         "idle_cpu": col(lambda r: (r.get("tray_idle") or {}).get("cpu_seconds_per_second")),
         "idle_private_mb": col(lambda r: (r.get("tray_idle") or {}).get("private_mb")),
-        "gpu_median_mb": col(lambda r: (r.get("gpu") or {}).get("median_mb")),
-        "gpu_available_runs": sum(1 for r in runs if (r.get("gpu") or {}).get("available")),
+        "gpu_median_mb": col(lambda r: ((r.get("gpu") or {}).get("memory") or {}).get("median_mb")),
+        "gpu_engine_median_pct": col(lambda r: ((r.get("gpu") or {}).get("engine") or {}).get("median_mb")),
+        "gpu_available_runs": sum(1 for r in runs if ((r.get("gpu") or {}).get("memory") or {}).get("available")),
         "failures": [f for r in runs for f in r.get("failures", [])],
     }
 

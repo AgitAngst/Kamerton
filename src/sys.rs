@@ -105,6 +105,14 @@ pub fn hwnd(raw: isize) -> HWND {
 }
 
 /// Поставить окно (поверх всех), не показывая и не активируя.
+/// Подвинуть окно, не меняя размера (размер держит GPUI `Window::resize`).
+pub fn move_only(raw: isize, x: i32, y: i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
+    unsafe {
+        let _ = SetWindowPos(hwnd(raw), None, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+}
+
 pub fn move_to(raw: isize, x: i32, y: i32, w: i32, h: i32) {
     unsafe {
         let _ = SetWindowPos(hwnd(raw), Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);

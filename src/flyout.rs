@@ -6,7 +6,7 @@
 // Пробуждение из потоков трея и звука — ворота `Gate` (condvar + waker), задачу вида ведёт GPUI.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -707,7 +707,7 @@ fn parse_dd_item_focus_key(key: &str) -> Option<(&str, usize)> {
 #[derive(Clone)]
 struct DropdownData {
     labels: Vec<String>,
-    selected: usize,
+    selected: Option<usize>,
     pick: PickHandler,
 }
 
@@ -745,6 +745,7 @@ pub struct FlyoutView {
     help: Option<&'static str>,
     deleting: Option<usize>,
     focus_app: Option<String>,
+    deleting_app: Option<String>,
     capture: Option<Slot>,
     /// Нажатая при записи медиа-клавиша (хук клавиатуры положил её сюда и разбудил ворота).
     media_press: Arc<Mutex<Option<Combo>>>,
@@ -858,6 +859,7 @@ impl FlyoutView {
             from_settings: false,
             help: None,
             focus_app: None,
+            deleting_app: None,
             deleting: None,
             capture: None,
             media_press: Arc::new(Mutex::new(None)),
@@ -1059,7 +1061,7 @@ impl FlyoutView {
                 Edge::Right => x += off,
             }
         }
-        window.resize(anvil_gpui::gpui::size(px(WIDTH), px(self.want_h)));
+        window.resize(anvil_gpui::gpui::size(px(WIDTH), px(h as f32 / s.scale)));
         let (ow, oh) = sys::window_rect(self.hwnd).map(|r| (r.right - r.left, r.bottom - r.top)).unwrap_or((w, h));
         if std::env::var_os("KAMERTON_TRACE").is_some() {
             eprintln!(
@@ -1093,6 +1095,8 @@ impl FlyoutView {
         self.from_settings = false;
         self.help = None;
         self.deleting = None;
+        self.deleting_app = None;
+        self.page_scroll.set_offset(Default::default());
         self.stop_capture();
         self.open_menu = None;
         self.open_dropdown = None;
@@ -1252,6 +1256,7 @@ impl FlyoutView {
     }
 
     fn start_capture(&mut self, slot: Slot) {
+        self.deleting_app = None;
         let mut edit = self.shared.hotkey_edit.lock().unwrap();
         if edit.pending.is_none() {
             edit.error = None;
@@ -1459,6 +1464,33 @@ fn app_name(a: &AudioApp) -> String {
     }
 }
 
+/// Сначала активные сеансы, затем известные программы без текущего сеанса.
+fn app_choices(snapshot: &Snapshot, s: &Settings) -> Vec<(String, String)> {
+    let mut apps = rules::running_apps(snapshot);
+    let mut seen: BTreeSet<_> = apps.iter().map(|(exe, _)| exe.clone()).collect();
+    for exe in s
+        .rules
+        .iter()
+        .map(|r| &r.app)
+        .chain(s.app_hotkeys.keys().map(|(_, exe)| exe))
+        .chain(&s.hotkey_apps)
+        .chain(s.limit_apps.keys())
+        .chain(&s.duck_apps)
+        .chain(s.app_routes.keys())
+        .chain(s.memory.keys())
+    {
+        if !exe.is_empty()
+            && exe != "system"
+            && !exe.starts_with("pid:")
+            && !s.hidden_apps.contains(exe)
+            && seen.insert(exe.clone())
+        {
+            apps.push((exe.clone(), exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_string()));
+        }
+    }
+    apps
+}
+
 /// Убираем общее описание, только если короткая подпись однозначна.
 fn route_label(name: &str, devices: &[Device], flow: Flow) -> String {
     fn compact(s: &str) -> &str {
@@ -1644,7 +1676,9 @@ impl FlyoutView {
         }
         if key.eq_ignore_ascii_case("escape") && !self.mixer {
             cx.stop_propagation();
-            if self.page == Page::Mixer {
+            if self.deleting_app.take().is_some() || self.deleting.take().is_some() {
+                cx.notify();
+            } else if self.page == Page::Mixer {
                 self.close(window);
             } else {
                 self.go_back(window, cx);
@@ -2699,6 +2733,7 @@ impl FlyoutView {
                         self.page = Page::Hotkeys;
                         self.hotkeys_tab = HotkeyTab::Apps;
                         self.focus_app = Some(k.exe.clone());
+                        self.page_scroll.scroll_to_bottom();
                     }
                     idx += 1;
                 }
@@ -2794,7 +2829,7 @@ impl FlyoutView {
         key: &str,
         name: &str,
         labels: Vec<String>,
-        selected: usize,
+        selected: impl Into<Option<usize>>,
         width: f32,
         cx: &mut Context<Self>,
         on_pick: impl Fn(&mut FlyoutView, usize, &mut Window, &mut Context<FlyoutView>) + 'static,
@@ -2804,9 +2839,9 @@ impl FlyoutView {
             let k = key.to_string();
             move |this, w, cx| this.toggle_dropdown(&k, w, cx)
         });
-        self.dropdown_data
-            .insert(key.to_string(), DropdownData { labels: labels.clone(), selected, pick: Rc::new(on_pick) });
-        let selected_text = labels.get(selected).cloned().unwrap_or_default();
+        let selected = selected.into();
+        let selected_text = selected.and_then(|i| labels.get(i)).cloned().unwrap_or_else(|| name.to_string());
+        self.dropdown_data.insert(key.to_string(), DropdownData { labels, selected, pick: Rc::new(on_pick) });
         let field = div()
             .id(ElementId::Name(SharedString::from(format!("dropdown-{key}"))))
             .w(px(width))
@@ -2820,7 +2855,11 @@ impl FlyoutView {
             .cursor(CursorStyle::PointingHand)
             .track_focus(&focus)
             .role(anvil_gpui::gpui::Role::Button)
-            .aria_label(SharedString::from(format!("{name}: {selected_text}")))
+            .aria_label(SharedString::from(if selected.is_some() {
+                format!("{name}: {selected_text}")
+            } else {
+                selected_text.clone()
+            }))
             .px(px(12.0))
             .flex()
             .flex_row()
@@ -2857,7 +2896,8 @@ impl FlyoutView {
     fn step_dropdown(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.open_dropdown.clone() else { return };
         let Some(data) = self.dropdown_data.get(&key) else { return };
-        let current = self.focused_item(window, cx).filter(|(id, _)| id == &key).map_or(data.selected, |(_, i)| i);
+        let current =
+            self.focused_item(window, cx).filter(|(id, _)| id == &key).map_or(data.selected.unwrap_or(0), |(_, i)| i);
         let Some(i) = dropdown_step(current, data.labels.len(), down) else { return };
         self.focus_for(&dd_item_focus_key(&key, i), cx).focus(window, cx);
         let handle = self.dropdown_scrolls.entry(key).or_default();
@@ -2867,13 +2907,18 @@ impl FlyoutView {
 
     /// Открыть/закрыть список поля (клик и Enter/Space — одно ядро).
     fn toggle_dropdown(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.capture.is_some() {
+            self.stop_capture();
+        }
+        self.deleting_app = None;
+        self.deleting = None;
         if self.open_dropdown.as_deref() == Some(key) {
             self.dismiss_dropdown(window, cx);
         } else if let Some(d) = self.dropdown_data.get(key)
             && !d.labels.is_empty()
         {
             self.open_dropdown = Some(key.to_string());
-            let i = d.selected.min(d.labels.len() - 1);
+            let i = d.selected.unwrap_or(0).min(d.labels.len() - 1);
             self.dropdown_scrolls.entry(key.to_string()).or_default().scroll_to_item(i);
             self.focus_for(&dd_item_focus_key(key, i), cx).focus(window, cx);
         }
@@ -2906,7 +2951,7 @@ impl FlyoutView {
             .flex_col()
             .py(px(5.0));
         for (i, label) in labels.iter().enumerate() {
-            let is_sel = i == selected;
+            let is_sel = Some(i) == selected;
             let pick_c = Rc::clone(&pick);
             let item_focus = self.focus_for(&dd_item_focus_key(&open_key, i), cx);
             list = list.child(
@@ -3782,6 +3827,8 @@ impl FlyoutView {
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_capture();
+        self.deleting_app = None;
+        self.page_scroll.set_offset(Default::default());
         self.help = None;
         self.deleting = None;
         self.page = if std::mem::take(&mut self.from_settings) { Page::Settings } else { Page::Mixer };
@@ -4600,10 +4647,10 @@ impl FlyoutView {
         } else {
             ("—".to_string(), false, palette.faint)
         };
-        let hint = if capturing { T::CaptureHint.get() } else { T::Change.get() };
+        let clear = combo.is_some() && !capturing;
         let mut field = div()
             .id(ElementId::Name(SharedString::from(format!("hkfield-{}", slot.key()))))
-            .tooltip(tip(hint.to_string()))
+            .when(!capturing, |s| s.tooltip(tip(if clear { text.clone() } else { T::Change.get().to_string() })))
             .relative()
             .w_full()
             .h(px(28.0))
@@ -4611,15 +4658,17 @@ impl FlyoutView {
             .cursor(CursorStyle::PointingHand)
             .track_focus(&focus)
             .role(anvil_gpui::gpui::Role::Button)
-            .aria_label(name.to_string())
+            .aria_label(format!("{name}: {text}"))
             .flex()
             .items_center()
             .justify_center()
             .px(px(4.0))
+            .when(clear, |s| s.pr(px(26.0)))
+            .when(taken, |s| s.pl(px(18.0)))
             .font(if semibold { font_semibold(12.0) } else { font_ui(12.0) })
             .text_size(px(12.0))
             .text_color(color)
-            .child(div().truncate().child(text));
+            .child(div().min_w(px(0.0)).truncate().child(text));
         field = if capturing {
             field.bg(palette.soft(palette.accent)).border_2().border_color(palette.accent)
         } else {
@@ -4643,7 +4692,7 @@ impl FlyoutView {
             }
         }));
         let mut wrap = div().relative().w_full().child(field);
-        if combo.is_some() {
+        if clear {
             let label = format!("{}: {name}", T::ClearHotkey.get());
             let slot_c = slot.clone();
             let clear_focus = self.focus_for(&format!("hkclear:{}", slot.key()), cx);
@@ -4678,8 +4727,6 @@ impl FlyoutView {
                         cx.notify();
                     })),
             );
-            // Текст поля уже, чтобы не залезал под крестик.
-            let _ = &wrap;
         }
         wrap.into_any_element()
     }
@@ -4725,8 +4772,15 @@ impl FlyoutView {
             CardIcon::Device(kind) => icons::device(16.0, palette.weak.into(), kind).into_any_element(),
             CardIcon::App => Icon::Window.element(px(16.0), palette.weak).into_any_element(),
         };
-        let mut head =
-            div().h(px(18.0)).flex_none().flex().flex_row().items_center().gap(px(8.0)).child(icon_el).child(
+        let mut head = div()
+            .h(px(if matches!(icon, CardIcon::App) { 30.0 } else { 18.0 }))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(icon_el)
+            .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
@@ -4735,6 +4789,51 @@ impl FlyoutView {
                     .text_color(palette.text)
                     .child(div().truncate().child(name.to_string())),
             );
+        if let Some((_, Slot::App(_, exe), _)) = fields.first() {
+            let exe = exe.clone();
+            let id = format!("hk-trash-{exe}");
+            if self.deleting_app.as_ref() == Some(&exe) {
+                head = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.0))
+                            .text_color(palette.text)
+                            .child(T::DeleteAppKeys.get().to_string()),
+                    )
+                    .child(
+                        Button::danger(palette, "hk-delete", T::Delete.get())
+                            .focus(self.focus_for("hk-delete", cx))
+                            .on_click(cx, move |this, w, cx| {
+                                this.remove_app_keys(&exe);
+                                this.focus_for("dropdown:hk-add", cx).focus(w, cx);
+                                cx.notify();
+                            }),
+                    )
+                    .child(self.cancel_delete(palette, cx));
+            } else {
+                head = head.child(
+                    IconButton::at(
+                        palette,
+                        ElementId::Name(id.clone().into()),
+                        Icon::Trash,
+                        T::DeleteAppKeys.get().to_string(),
+                    )
+                    .focus(self.focus_for(&id, cx))
+                    .tooltip(T::DeleteAppKeys.get().to_string())
+                    .on_click(cx, move |this, w, cx| {
+                        this.stop_capture();
+                        this.deleting_app = Some(exe.clone());
+                        this.focus_for("cancel-delete", cx).focus(w, cx);
+                        cx.notify();
+                    }),
+                );
+            }
+        }
         if badge {
             head = head.child(
                 div()
@@ -4792,6 +4891,66 @@ impl FlyoutView {
             .into_any_element()
     }
 
+    fn cancel_delete(&mut self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
+        IconButton::at(palette, ElementId::Name("cancel-delete".into()), Icon::Close, T::Cancel.get().to_string())
+            .focus(self.focus_for("cancel-delete", cx))
+            .tooltip(T::Cancel.get().to_string())
+            .on_click(cx, |this, _w, cx| {
+                this.deleting = None;
+                this.deleting_app = None;
+                cx.notify();
+            })
+            .into_any_element()
+    }
+
+    fn remove_app_keys(&mut self, exe: &str) {
+        self.stop_capture();
+        let mut edit = self.shared.hotkey_edit.lock().unwrap();
+        if matches!(&edit.pending, Some((Slot::App(_,app),_)) if app == exe) {
+            edit.pending = None;
+        }
+        let mut s = self.shared.settings.lock().unwrap();
+        s.remove_hotkey_app(exe);
+        s.save();
+        drop(s);
+        drop(edit);
+        if self.focus_app.as_deref() == Some(exe) {
+            self.focus_app = None;
+        }
+        self.deleting_app = None;
+        crate::tray::reload_hotkeys();
+    }
+
+    fn add_app_picker(&mut self, palette: Palette, apps: Vec<(String, String)>, cx: &mut Context<Self>) -> AnyElement {
+        if apps.is_empty() {
+            return Self::help_text(palette, T::AppHotkeysHint);
+        }
+        let rules = self.page == Page::Rules;
+        let (id, title) = if rules { ("rule-add", T::AddRule) } else { ("hk-add", T::AddApp) };
+        let labels = apps.iter().map(|(_, name)| name.clone()).collect();
+        self.dropdown(palette, id, title.get(), labels, None, WIDTH - 2.0 * PAD_X - 2.0, cx, move |this, idx, w, cx| {
+            let Some((exe, _)) = apps.get(idx) else { return };
+            let mut s = this.shared.settings.lock().unwrap();
+            let focus = if rules {
+                let i = s.rules.len();
+                s.rules.push(AppRule { app: exe.clone(), ..Default::default() });
+                format!("dropdown:rule-app-{i}")
+            } else {
+                s.hotkey_apps.insert(exe.clone());
+                this.focus_app = Some(exe.clone());
+                format!("hk:{}", Slot::App(AppAction::ALL[0], exe.clone()).key())
+            };
+            s.save();
+            drop(s);
+            if rules {
+                crate::tray::refresh();
+            }
+            this.page_scroll.scroll_to_bottom();
+            this.focus_for(&focus, cx).focus(w, cx);
+            cx.notify();
+        })
+    }
+
     fn hotkeys_page(&mut self, palette: Palette, snapshot: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
         let settings = self.shared.settings.lock().unwrap().clone();
         let mut col = div().flex().flex_col();
@@ -4817,6 +4976,8 @@ impl FlyoutView {
                 };
                 if next != this.hotkeys_tab {
                     this.stop_capture();
+                    this.deleting_app = None;
+                    this.page_scroll.set_offset(Default::default());
                 }
                 this.hotkeys_tab = next;
                 cx.notify();
@@ -4902,20 +5063,16 @@ impl FlyoutView {
             }
             HotkeyTab::Apps => {
                 let mut exes: Vec<String> = settings.app_hotkeys.keys().map(|(_, e)| e.clone()).collect();
-                if let Some(e) = &self.focus_app {
-                    exes.push(e.clone());
-                }
+                exes.extend(settings.hotkey_apps.iter().cloned());
                 exes.sort();
                 exes.dedup();
-                if exes.is_empty() {
-                    body = body.child(
-                        div()
-                            .font(font_ui(13.0))
-                            .text_size(px(13.0))
-                            .text_color(palette.weak)
-                            .child(T::AppHotkeysHint.get().to_string()),
-                    );
+                if let Some(e) = &self.focus_app {
+                    exes.retain(|app| app != e);
+                    exes.push(e.clone());
                 }
+                let mut apps = app_choices(snapshot, &settings);
+                let had_apps = !apps.is_empty();
+                apps.retain(|(exe, _)| !exes.contains(exe));
                 for exe in exes {
                     let name = snapshot
                         .devices
@@ -4936,6 +5093,11 @@ impl FlyoutView {
                         .collect();
                     body = body.child(self.hotkey_card(palette, CardIcon::App, &name, false, fields, cx));
                 }
+                body = body.child(if had_apps && apps.is_empty() {
+                    Self::help_text(palette, T::AllAppsAdded)
+                } else {
+                    self.add_app_picker(palette, apps, cx)
+                });
             }
         }
         col = col.child(body);
@@ -4945,9 +5107,12 @@ impl FlyoutView {
             Some(Conflict::Duplicate) => (T::DuplicateHotkey.get(), palette.danger),
             Some(Conflict::Unavailable) => (T::UnavailableHotkey.get(), palette.danger),
             Some(Conflict::Invalid) => (T::InvalidHotkey.get(), palette.danger),
+            None if self.capture.is_some() => (T::CaptureHint.get(), palette.weak),
             None => (T::HotkeysHint.get(), palette.weak),
         };
-        col = col.child(div().font(font_ui(11.5)).text_size(px(11.5)).text_color(color).child(hint.to_string()));
+        col = col.child(
+            div().min_h(px(38.0)).font(font_ui(11.5)).text_size(px(11.5)).text_color(color).child(hint.to_string()),
+        );
         if self.shared.hotkey_free.lock().unwrap().values().any(|free| !free) {
             col = col.child(
                 div()
@@ -5258,6 +5423,8 @@ impl FlyoutView {
                     2 => RulesTab::Apps,
                     _ => RulesTab::Limit,
                 };
+                this.deleting = None;
+                this.page_scroll.set_offset(Default::default());
                 cx.notify();
             },
         ));
@@ -5600,6 +5767,7 @@ impl FlyoutView {
                 }
             }
             RulesTab::Apps => {
+                let running = app_choices(snapshot, &st);
                 if st.rules.is_empty() {
                     body = body.child(
                         div()
@@ -5636,7 +5804,6 @@ impl FlyoutView {
                         app_exes.push(String::new());
                     }
                     let app_sel = app_exes.iter().position(|e| e == &r.app).unwrap_or(0);
-                    let app_exes_pick = app_exes.clone();
                     let mut when_labels = vec![T::WhenRunning.get().to_string()];
                     let mut when_vals: Vec<When> = vec![When::Running];
                     for d in &snapshot.devices {
@@ -5658,25 +5825,27 @@ impl FlyoutView {
                     }
                     let dev_sel = dev_vals.iter().position(|v| v == &r.device).unwrap_or(0);
                     let mut top_row = div().flex().flex_row().items_center().gap(px(8.0));
-                    top_row = top_row.child(self.dropdown(
-                        palette,
-                        &format!("rule-app-{i}"),
-                        T::PickApp.get(),
-                        app_labels,
-                        app_sel,
-                        190.0,
-                        cx,
-                        move |this, idx, _w, cx| {
-                            let mut s = this.shared.settings.lock().unwrap();
-                            if let (Some(rule), Some(exe)) = (s.rules.get_mut(i), app_exes_pick.get(idx)) {
-                                rule.app = exe.clone();
-                            }
-                            s.save();
-                            crate::tray::refresh();
-                            cx.notify();
-                        },
-                    ));
-                    top_row = top_row.child(div().flex_1());
+                    if self.deleting != Some(i) {
+                        top_row = top_row.child(self.dropdown(
+                            palette,
+                            &format!("rule-app-{i}"),
+                            T::PickApp.get(),
+                            app_labels,
+                            app_sel,
+                            190.0,
+                            cx,
+                            move |this, idx, _w, cx| {
+                                let mut s = this.shared.settings.lock().unwrap();
+                                if let (Some(rule), Some(exe)) = (s.rules.get_mut(i), app_exes.get(idx)) {
+                                    rule.app = exe.clone();
+                                }
+                                s.save();
+                                crate::tray::refresh();
+                                cx.notify();
+                            },
+                        ));
+                        top_row = top_row.child(div().flex_1());
+                    }
                     if self.deleting == Some(i) {
                         top_row = top_row
                             .child(
@@ -5684,6 +5853,7 @@ impl FlyoutView {
                                     .font(font_ui(13.0))
                                     .text_size(px(13.0))
                                     .text_color(palette.text)
+                                    .flex_1()
                                     .child(T::DeleteRuleConfirm.get().to_string()),
                             )
                             .child(
@@ -5693,18 +5863,25 @@ impl FlyoutView {
                                     T::Delete.get().to_string(),
                                 )
                                 .focus(self.focus_for(&format!("rule-delete-{i}"), cx))
-                                .on_click(cx, move |this, _w, cx| {
+                                .on_click(cx, move |this, w, cx| {
                                     let mut s = this.shared.settings.lock().unwrap();
                                     if i < s.rules.len() {
                                         s.rules.remove(i);
                                     }
+                                    let next = if s.rules.is_empty() {
+                                        "dropdown:rule-add".to_string()
+                                    } else {
+                                        format!("dropdown:rule-app-{}", i.min(s.rules.len() - 1))
+                                    };
                                     s.save();
                                     drop(s);
                                     this.deleting = None;
+                                    this.focus_for(&next, cx).focus(w, cx);
                                     crate::tray::refresh();
                                     cx.notify();
                                 }),
-                            );
+                            )
+                            .child(self.cancel_delete(palette, cx));
                     } else {
                         top_row = top_row.child(
                             IconButton::at(
@@ -5715,8 +5892,9 @@ impl FlyoutView {
                             )
                             .focus(self.focus_for(&format!("rule-trash-{i}"), cx))
                             .tooltip(T::Delete.get().to_string())
-                            .on_click(cx, move |this, _w, cx| {
+                            .on_click(cx, move |this, w, cx| {
                                 this.deleting = Some(i);
+                                this.focus_for("cancel-delete", cx).focus(w, cx);
                                 cx.notify();
                             }),
                         );
@@ -5843,19 +6021,7 @@ impl FlyoutView {
                     );
                     body = body.child(div().pb(px(8.0)).child(card));
                 }
-                let first_exe = running.first().map(|(e, _)| e.clone()).unwrap_or_default();
-                body = body.child(
-                    Button::secondary(palette, "kamerton-rule-add", T::AddRule.get())
-                        .focus(self.focus_for("rule-add", cx))
-                        .on_click(cx, move |this, _w, cx| {
-                            let mut s = this.shared.settings.lock().unwrap();
-                            s.rules.push(AppRule { app: first_exe.clone(), ..Default::default() });
-                            s.save();
-                            drop(s);
-                            crate::tray::refresh();
-                            cx.notify();
-                        }),
-                );
+                body = body.child(self.add_app_picker(palette, running, cx));
             }
         }
         col.child(body).into_any_element()
@@ -6274,6 +6440,18 @@ mod tests {
     }
 
     #[test]
+    fn picker_includes_known_apps_once_without_hidden_or_system_entries() {
+        let mut snapshot = Snapshot::default();
+        snapshot.devices.push(dev("out", true, 2));
+        let s = Settings::parse(
+            "hotkey_app=0.exe\nrule.0.app=player.exe\nhotkey_app=player.exe\nduck_app=system\nduck_app=pid:4\nhide_app=hidden.exe\nduck_app=hidden.exe\n",
+        );
+        let apps = app_choices(&snapshot, &s);
+        assert_eq!(apps.iter().map(|(exe, _)| exe.as_str()).collect::<Vec<_>>(), ["0.exe", "1.exe", "player.exe"]);
+        assert!(app_choices(&Snapshot::default(), &Settings::default()).is_empty());
+    }
+
+    #[test]
     fn dropdown_navigation_stays_in_bounds() {
         assert_eq!(dropdown_step(0, 0, true), None);
         assert_eq!(dropdown_step(0, 48, false), Some(0));
@@ -6346,8 +6524,14 @@ mod tests {
     fn dropdown_data_keyed_by_field() {
         // Регрессия P0-1: данные нескольких dropdown не перезаписывают друг друга.
         let mut map: HashMap<String, DropdownData> = HashMap::new();
-        map.insert("a".into(), DropdownData { labels: vec!["A".into()], selected: 0, pick: Rc::new(|_, _, _, _| {}) });
-        map.insert("b".into(), DropdownData { labels: vec!["B".into()], selected: 0, pick: Rc::new(|_, _, _, _| {}) });
+        map.insert(
+            "a".into(),
+            DropdownData { labels: vec!["A".into()], selected: Some(0), pick: Rc::new(|_, _, _, _| {}) },
+        );
+        map.insert(
+            "b".into(),
+            DropdownData { labels: vec!["B".into()], selected: None, pick: Rc::new(|_, _, _, _| {}) },
+        );
         assert_eq!(map.get("a").unwrap().labels, vec!["A".to_string()]);
         assert_eq!(map.get("b").unwrap().labels, vec!["B".to_string()]);
     }

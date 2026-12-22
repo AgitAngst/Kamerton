@@ -3,6 +3,17 @@
 All notable changes to Kamerton are documented here.
 Versions before 1.5.0 are on the GitHub Releases page (release notes of each tag).
 
+## 1.6.2 — 2026-12-22
+
+- Choose an app before creating a Per app rule. The picker lists active playback sessions
+  and apps remembered by Kamerton. Canceling the picker leaves the rules unchanged.
+- Add apps directly from Hotkeys → Apps. Explicitly added cards survive a restart even
+  without a shortcut. Remove a card and its shortcuts together without deleting its rules.
+- Keep delete confirmations inside the card. Press Escape or click the close button to cancel.
+- Limit the flyout to the monitor's work area and scroll to newly added cards in long lists.
+- Reserve space for the clear button, show the full shortcut on hover and hide the tooltip
+  and clear button while recording a replacement.
+
 ## 1.6.1 — 2026-12-22
 
 - Optimize release builds for size by default, including local packages and GitHub releases.

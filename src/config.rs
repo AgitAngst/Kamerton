@@ -68,6 +68,8 @@ pub struct Settings {
     pub hotkeys: BTreeMap<Action, Combo>,
     /// Сочетания на программу: `apphotkey.<действие>.<путь exe в нижнем регистре>=<сочетание>`.
     pub app_hotkeys: BTreeMap<(AppAction, String), Combo>,
+    /// Явно добавленные карточки остаются и без назначенных сочетаний.
+    pub hotkey_apps: BTreeSet<String>,
     /// Сочетание на устройство — сделать его основным: `devhotkey.<id устройства>=<сочетание>`.
     pub device_hotkeys: BTreeMap<String, Combo>,
     /// Громкость устройства вывода с клавиатуры: `devvolkey.<louder|quieter|mute>.<id устройства>=<сочетание>`.
@@ -130,6 +132,7 @@ impl Default for Settings {
             expanded: false,
             hotkeys: BTreeMap::new(),
             app_hotkeys: BTreeMap::new(),
+            hotkey_apps: BTreeSet::new(),
             device_hotkeys: BTreeMap::new(),
             device_vol_hotkeys: BTreeMap::new(),
             limit_device: None,
@@ -194,6 +197,11 @@ fn opt(v: &str) -> Option<String> {
 }
 
 impl Settings {
+    pub fn remove_hotkey_app(&mut self, exe: &str) {
+        self.hotkey_apps.remove(exe);
+        self.app_hotkeys.retain(|(_, app), _| app != exe);
+    }
+
     /// Ночной режим, если включён.
     pub fn night(&self) -> Option<Night> {
         self.night.then_some(Night { from: self.night_from, to: self.night_to, limit: self.night_limit })
@@ -298,6 +306,8 @@ impl Settings {
                 if let Ok(l) = v.parse::<u8>() {
                     s.duck_level = l.clamp(5, 95);
                 }
+            } else if k == "hotkey_app" && !v.is_empty() && !v.starts_with("pid:") && v != "system" {
+                s.hotkey_apps.insert(v.to_lowercase());
             } else if k == "duck_app" && !v.is_empty() {
                 s.duck_apps.insert(v.to_lowercase());
             } else if let Some(rest) = k.strip_prefix("rule.") {
@@ -469,6 +479,9 @@ impl Settings {
         for (a, c) in &self.hotkeys {
             out.push_str(&format!("hotkey.{}={}\n", a.key(), c.to_text()));
         }
+        for exe in &self.hotkey_apps {
+            out.push_str(&format!("hotkey_app={exe}\n"));
+        }
         for ((a, exe), c) in &self.app_hotkeys {
             out.push_str(&format!("apphotkey.{}.{}={}\n", a.key(), exe, c.to_text()));
         }
@@ -599,6 +612,21 @@ devvolkey.louder.=Ctrl+Alt+2
         assert_eq!(s.skip_version.as_deref(), Some("1.2.3"));
         assert_eq!(Settings::parse(&s.format()), s);
         assert!(Settings::parse("").check_updates);
+    }
+
+    #[test]
+    fn removing_hotkey_card_preserves_other_apps_and_rules() {
+        let mut s = Settings::parse(concat!(
+            "hotkey_app=A.exe\nhotkey_app=b.exe\nhotkey_app=c.exe\n",
+            "apphotkey.louder.a.exe=Ctrl+F7\napphotkey.mute.a.exe=Ctrl+F8\n",
+            "apphotkey.mute.b.exe=Ctrl+F9\nrule.0.app=a.exe\n",
+        ));
+        s.remove_hotkey_app("a.exe");
+        let restored = Settings::parse(&s.format());
+        assert_eq!(restored.hotkey_apps, BTreeSet::from(["b.exe".into(), "c.exe".into()]));
+        assert_eq!(restored.app_hotkeys.len(), 1);
+        assert!(restored.app_hotkeys.contains_key(&(AppAction::Mute, "b.exe".into())));
+        assert_eq!(restored.rules[0].app, "a.exe");
     }
 
     #[test]

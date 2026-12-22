@@ -157,6 +157,9 @@ pub enum T {
     TrayIconRow,
     IconColorRow,
     AppHotkeysHint,
+    DeleteAppKeys,
+    Cancel,
+    AllAppsAdded,
     DefaultBadge,
     Input,
     BalanceCenter,
@@ -194,7 +197,7 @@ pub enum T {
 
 impl T {
     #[cfg(test)]
-    pub const ALL: [T; 152] = [
+    pub const ALL: [T; 155] = [
         T::NoApps,
         T::Mute,
         T::Unmute,
@@ -315,6 +318,9 @@ impl T {
         T::TrayIconRow,
         T::IconColorRow,
         T::AppHotkeysHint,
+        T::DeleteAppKeys,
+        T::Cancel,
+        T::AllAppsAdded,
         T::DefaultBadge,
         T::Input,
         T::BalanceCenter,
@@ -504,9 +510,12 @@ impl T {
             T::TrayIconRow => ("Значок", "Tray icon"),
             T::IconColorRow => ("Цвет", "Color"),
             T::AppHotkeysHint => (
-                "Сочетания программы — правый щелчок по её строке → «Горячие клавиши…»",
-                "App hotkeys: right-click its row → “Hotkeys…”",
+                "Чтобы программа появилась в списке, включите в ней звук.",
+                "Play audio in an app to make it appear in the list.",
             ),
+            T::DeleteAppKeys => ("Удалить все сочетания?", "Remove all shortcuts?"),
+            T::Cancel => ("Отмена", "Cancel"),
+            T::AllAppsAdded => ("Все доступные программы добавлены", "All available apps added"),
             T::DefaultBadge => ("Основное", "Default"),
             T::Input => ("Ввод", "Input"),
             T::BalanceCenter => ("Центр", "Center"),

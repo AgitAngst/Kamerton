@@ -859,6 +859,13 @@ fn update_rect(hwnd: HWND) {
 /// Хук колеса: только сравнить курсор с прямоугольником значка — хук держит мышь всей системы.
 unsafe extern "system" fn wheel_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && wparam.0 as u32 == WM_MOUSEWHEEL {
+        // Хук видит колесо раньше GPUI, в том числе при выходе за край окна и из отдельного микшера.
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+        let primary = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        if unsafe { GetAsyncKeyState(primary.0.into()) } < 0 {
+            return unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) };
+        }
         let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         let r = Rect {
             left: ICON_RECT[0].load(Ordering::Relaxed),

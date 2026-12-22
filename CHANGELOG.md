@@ -3,6 +3,17 @@
 All notable changes to Kamerton are documented here.
 Versions before 1.5.0 are on the GitHub Releases page (release notes of each tag).
 
+## 1.7.4 — 2026-12-22
+
+- Show a translucent copy of the application's icon under the pointer in both mixers.
+  Keep the name beside it and move the label to the left near the right edge.
+- Give the icon and the full name and route line separate drag handles clear of the
+  volume slider. A click without dragging still opens route details.
+- Consume pointer movement, scrolling and button release during a drag, including
+  after Escape. Protect volume, balance and mute controls beneath the pointer.
+- Pause tray and outside-window volume scrolling while the primary mouse button is down.
+- Isolate demo slider and mute interactions from Windows audio during gesture checks.
+
 ## 1.7.3 — 2026-12-22
 
 - Click an app name, icon or route label to inspect the full current session and Windows

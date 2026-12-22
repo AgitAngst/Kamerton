@@ -47,6 +47,7 @@ python E:/dev_personal/tools/checks.py --repo . --logs E:/dev_personal/kamerton-
 | `KAMERTON_EXPANDED=0\|1` | вид окна (свёрнуто / развёрнуто) для снимков; `settings.txt` не меняется |
 | `KAMERTON_PAGE=hotkeys\|profiles\|settings` | окно `--flyout` сразу на странице настроек |
 | `KAMERTON_DEMO_MIXER=1` | выдуманные устройства и программы; перенос меняет снимок до закрытия процесса, без записи маршрута в Windows |
+| `KAMERTON_TRACE=1` с `KAMERTON_DEMO_MIXER=1` | при переносе за имя на ползунок другого устройства ожидается `trace: demo drop` без `demo volume` и `demo mute`; после Esc не должно быть и `demo drop`. Обычное движение самого ползунка даёт `demo volume` |
 | `KAMERTON_EXPAND=1` | с `KAMERTON_DEMO_MIXER` — строки программ с подписями раскрыты сразу, без движения |
 | `KAMERTON_UPDATE_DEMO=uptodate\|checking\|available\|downloading\|ready\|failed\|ratelimit` | шапка «Настроек» показывает выдуманное состояние обновления (снимки), GitHub не трогается |
 | `KAMERTON_PAGE=osd` с `KAMERTON_OSD=<проценты>[m]` | окно `--flyout` сразу плашкой громкости (`m` — «без звука»), держится час; со `KAMERTON_SNAP` — снимок плашки |

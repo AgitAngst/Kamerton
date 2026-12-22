@@ -19,7 +19,7 @@ use anvil_gpui::gpui::prelude::*;
 use anvil_gpui::gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, ElementId, Entity, FocusHandle, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, RenderImage, Rgba,
-    ScrollHandle, SharedString, Subscription, Window, canvas, div, img, point, px,
+    ScrollEvent, ScrollHandle, SharedString, Subscription, Window, canvas, div, img, point, px,
 };
 use anvil_gpui::{
     Button, Icon, IconButton, Menu, MenuAlign, MenuEntry, MenuItem, MenuScrim, MenuState, Palette, Segmented,
@@ -306,10 +306,11 @@ pub fn content_height(s: &Snapshot, expanded: bool) -> f32 {
 }
 
 /// Программу тянут на другое устройство.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct DragApp {
     key: AppKey,
     name: String,
+    image: Option<Arc<RenderImage>>,
     flow: Flow,
     unavailable: Option<T>,
 }
@@ -855,9 +856,18 @@ struct DragState {
     origin: Point<Pixels>,
     pos: Point<Pixels>,
     moved: bool,
+    cancelled: bool,
 }
 
 impl DragState {
+    fn new(app: DragApp, origin: Point<Pixels>) -> Self {
+        Self { app, origin, pos: origin, moved: false, cancelled: false }
+    }
+
+    fn show_preview(&self) -> bool {
+        self.moved && !self.cancelled
+    }
+
     fn update(&mut self, pos: Point<Pixels>) {
         self.pos = pos;
         self.moved |= f32::from(self.origin.x - pos.x).hypot(f32::from(self.origin.y - pos.y)) >= 4.0;
@@ -1077,8 +1087,16 @@ impl FlyoutView {
     }
 
     fn set_volume(&mut self, target: Target, v: f32) {
+        if self.drag.is_some() {
+            return;
+        }
+        if self.demo.is_some() && std::env::var_os("KAMERTON_TRACE").is_some() {
+            eprintln!("trace: demo volume {v}");
+        }
         self.held.insert(target.clone(), (v, Instant::now()));
-        let _ = self.control.set_volume(target, v);
+        if self.demo.is_none() {
+            let _ = self.control.set_volume(target, v);
+        }
     }
 
     /// Поставить окно по месту и желаемой высоте; во время въезда — со сдвигом от панели задач.
@@ -1721,8 +1739,11 @@ impl FlyoutView {
             return;
         }
         // Esc во время перетаскивания отменяет перенос, а не закрывает окно (C-04).
-        if self.drag.is_some() && key.eq_ignore_ascii_case("escape") {
-            self.drag = None;
+        if let Some(drag) = &mut self.drag
+            && key.eq_ignore_ascii_case("escape")
+        {
+            // До отпускания кнопки движение всё ещё относится к отменённому жесту.
+            drag.cancelled = true;
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1804,7 +1825,7 @@ impl FlyoutView {
             return;
         }
         // `M` и `+`/`=`/`-` на сфокусированном ползунке громкости (F-08 эталона).
-        if !mods.control && !mods.alt {
+        if self.drag.is_none() && !mods.control && !mods.alt {
             let is_m = key.eq_ignore_ascii_case("m") && !mods.shift;
             let step_key = matches!(key, "+" | "=" | "-");
             if (is_m || step_key)
@@ -1842,6 +1863,7 @@ impl FlyoutView {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(drag) = &mut self.drag {
+            cx.stop_propagation();
             drag.update(event.position);
             // GPUI захватывает мышь до WM_LBUTTONUP. Служебное движение без
             // флага кнопки во время захвата не должно прерывать перенос.
@@ -1860,6 +1882,10 @@ impl FlyoutView {
     /// Завершить перетаскивание в точке `pos`: перенос на устройство под курсором, если оно подходит.
     fn finish_drag_at(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(mut drag) = self.drag.take() else { return };
+        if drag.cancelled {
+            cx.notify();
+            return;
+        }
         drag.update(pos);
         let target = drag_target_at(&self.target_bounds.borrow(), drag.app.flow, &drag.app.key.device, pos);
         if !drag.moved {
@@ -1880,6 +1906,12 @@ impl FlyoutView {
         canvas(
             |_, _, _| (),
             move |_, _, window, _| {
+                let scrolling = view.clone();
+                window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
+                    if phase.capture() && scrolling.upgrade().is_some_and(|v| v.read(cx).drag.is_some()) {
+                        cx.stop_propagation();
+                    }
+                });
                 let moving = view.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase.capture() {
@@ -2017,6 +2049,15 @@ impl FlyoutView {
 
     /// Переключить «без звука» цели по свежему снимку.
     fn toggle_mute_target(&mut self, target: &Target) {
+        if self.drag.is_some() {
+            return;
+        }
+        if self.demo.is_some() {
+            if std::env::var_os("KAMERTON_TRACE").is_some() {
+                eprintln!("trace: demo mute");
+            }
+            return;
+        }
         let snap = self.control.snapshot();
         let muted = snap
             .as_ref()
@@ -2294,27 +2335,8 @@ impl FlyoutView {
             None => None,
         };
         // Значок программы (или системный/запасной).
-        let icon_el: AnyElement = if !a.system
-            && let Some(image) = self.icon_for(a)
-        {
-            div().w(px(ICON)).h(px(ICON)).flex_none().child(img(image).w(px(ICON)).h(px(ICON))).into_any_element()
-        } else {
-            div()
-                .w(px(ICON))
-                .h(px(ICON))
-                .flex_none()
-                .rounded(px(sizes::RADIUS_CONTROL))
-                .bg(palette.raised)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(if a.system {
-                    icons::speaker(16.0, palette.weak.into(), 1.0, false).into_any_element()
-                } else {
-                    Icon::Window.element(px(16.0), palette.weak).into_any_element()
-                })
-                .into_any_element()
-        };
+        let image = if a.system { None } else { self.icon_for(a) };
+        let mut icon_el = Self::app_icon(palette, image.clone(), a.system).mt(px(13.0));
         let target = Target::App(a.key.clone());
         let shown = self.shown_value(&target, a.volume);
         let slider_key = format!("app:{key}");
@@ -2385,19 +2407,8 @@ impl FlyoutView {
             );
         }
 
-        // Ручка перетаскивания: значок + имя (только левой кнопкой). Ползунок — рядом, не внутри.
-        let mut handle = div()
-            .absolute()
-            .top(px(0.0))
-            .left(px(0.0))
-            .right(px(BUTTON + NUMBER_W + 16.0))
-            .h(px(APP_ROW))
-            .flex()
-            .flex_row()
-            .items_start()
-            .gap(px(10.0))
-            .child(div().mt(px(13.0)).child(icon_el))
-            .child(name_col);
+        // Название заканчивается выше дорожки, значок — левее неё.
+        name_col = name_col.h(px(26.0 + extra));
         if !a.system {
             let unavailable = if !snapshot.can_route {
                 Some(T::RouteUnavailable)
@@ -2406,27 +2417,34 @@ impl FlyoutView {
             } else {
                 None
             };
-            let drag_app = DragApp { key: a.key.clone(), name: name.clone(), flow, unavailable };
-            let track = slider_key.clone();
-            handle = handle
-                .cursor(if unavailable.is_none() { CursorStyle::OpenHand } else { CursorStyle::PointingHand })
-                .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
-                    if event.button != MouseButton::Left
-                        || !this.row_click_ok(std::slice::from_ref(&track), event.position)
-                    {
-                        return;
-                    }
-                    cx.stop_propagation();
-                    this.route_notice = None;
-                    this.drag = Some(DragState {
-                        app: drag_app.clone(),
-                        origin: event.position,
-                        pos: event.position,
-                        moved: false,
-                    });
-                    cx.notify();
-                }));
+            let drag_app = DragApp { key: a.key.clone(), name: name.clone(), image, flow, unavailable };
+            let handle = |el: anvil_gpui::gpui::Div| {
+                let app = drag_app.clone();
+                el.cursor(if unavailable.is_none() { CursorStyle::OpenHand } else { CursorStyle::PointingHand })
+                    .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
+                        if event.button != MouseButton::Left {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        this.route_notice = None;
+                        this.drag = Some(DragState::new(app.clone(), event.position));
+                        cx.notify();
+                    }))
+            };
+            icon_el = handle(icon_el);
+            name_col = handle(name_col);
         }
+        let handle = div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .right(px(BUTTON + NUMBER_W + 16.0))
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(10.0))
+            .child(icon_el)
+            .child(name_col);
         let mut row = div()
             .id(ElementId::Name(SharedString::from(format!("approw-{key}"))))
             .relative()
@@ -3476,6 +3494,9 @@ impl FlyoutView {
                         .focus(focus)
                         .state(state)
                         .on_change(cx, move |this, v, _w, cx| {
+                            if this.drag.is_some() || this.demo.is_some() {
+                                return;
+                            }
                             let v = if v.abs() < 0.06 { 0.0 } else { v };
                             this.held
                                 .insert(Target::Device(format!("balance:{dev_id}")), ((v + 1.0) / 2.0, Instant::now()));
@@ -3911,12 +3932,26 @@ impl FlyoutView {
             .into_any_element()
     }
 
+    fn app_icon(palette: Palette, image: Option<Arc<RenderImage>>, system: bool) -> anvil_gpui::gpui::Div {
+        let icon = div().w(px(ICON)).h(px(ICON)).flex_none();
+        if let Some(image) = image {
+            return icon.child(img(image).w(px(ICON)).h(px(ICON)));
+        }
+        icon.rounded(px(sizes::RADIUS_CONTROL)).bg(palette.raised).flex().items_center().justify_center().child(
+            if system {
+                icons::speaker(16.0, palette.weak.into(), 1.0, false).into_any_element()
+            } else {
+                Icon::Window.element(px(16.0), palette.weak).into_any_element()
+            },
+        )
+    }
+
     fn drag_overlay(&self, palette: Palette, window: &Window) -> AnyElement {
         // Новые границы появятся только в prepaint. До этого подсветке нужны
         // те же координаты последнего кадра, по которым обрабатывается отпускание.
         let mut targets = self.target_bounds.borrow_mut();
         let bounds = targets.drain(..);
-        let Some(drag) = self.drag.as_ref().filter(|drag| drag.moved) else {
+        let Some(drag) = self.drag.as_ref().filter(|drag| drag.show_preview()) else {
             if let Some((start, text)) = &self.route_notice
                 && start.elapsed() < Duration::from_secs(3)
             {
@@ -3942,7 +3977,7 @@ impl FlyoutView {
         let flow = drag.app.flow;
         let own = &drag.app.key.device;
         let over = drag_target_at(bounds.as_slice(), flow, own, pos);
-        let mut out = div().absolute().inset_0().overflow_hidden();
+        let mut out = div().absolute().inset_0().overflow_hidden().occlude();
         for (id, f, bounds) in bounds {
             if f != flow || &id == own {
                 continue;
@@ -3964,12 +3999,16 @@ impl FlyoutView {
         }
         let name = drag.app.unavailable.map_or_else(|| drag.app.name.clone(), |reason| reason.get().into());
         let size = window.viewport_size();
-        let left = (pos.x + px(14.0)).min(size.width - px(164.0)).max(px(4.0));
-        let top = (pos.y + px(6.0)).min(size.height - px(38.0)).max(px(4.0));
+        let x = (pos.x - px(ICON / 2.)).min(size.width - px(ICON)).max(px(0.));
+        let y = (pos.y - px(ICON / 2.)).min(size.height - px(ICON)).max(px(0.));
+        out = out.child(Self::app_icon(palette, drag.app.image.clone(), false).absolute().left(x).top(y).opacity(0.65));
+        let room_right = x + px(ICON + 170.) <= size.width;
+        let top = (pos.y - px(15.)).min(size.height - px(38.0)).max(px(4.0));
         out = out.child(
             div()
                 .absolute()
-                .left(left)
+                .when(room_right, |el| el.left(x + px(ICON + 6.)))
+                .when(!room_right, |el| el.right(size.width - x + px(6.)))
                 .top(top)
                 .max_w(px(160.0))
                 .rounded(px(sizes::RADIUS_CONTROL))
@@ -6707,15 +6746,20 @@ mod tests {
         let app = DragApp {
             key: AppKey { device: "a".into(), exe: "player.exe".into() },
             name: "Player".into(),
+            image: None,
             flow: Flow::Render,
             unavailable: None,
         };
-        let mut drag = DragState { app, origin, pos: origin, moved: false };
+        let mut drag = DragState::new(app, origin);
         drag.update(point(px(31.), px(52.)));
         assert!(!drag.moved);
         drag.update(point(px(34.), px(50.)));
         drag.update(origin);
         assert!(drag.moved);
+        assert!(drag.show_preview());
+        drag.cancelled = true;
+        drag.update(point(px(90.), px(80.)));
+        assert!(!drag.show_preview());
     }
 
     #[test]

@@ -461,6 +461,15 @@ impl Shared {
         model::visible(s, &st.hidden_apps, &st.hidden_devices)
     }
 
+    /// Отдельный микшер тоже может скрывать источники.
+    pub fn reload_visibility(&self) {
+        let mut st = self.settings.lock().unwrap();
+        let disk = Settings::load();
+        st.hidden_apps = disk.hidden_apps;
+        st.hidden_devices = disk.hidden_devices;
+        st.mixer_rect = disk.mixer_rect;
+    }
+
     pub fn request_repaint(&self) {
         (self.wake)();
     }
@@ -1109,7 +1118,7 @@ impl FlyoutView {
 
     fn save_mixer_rect(&mut self) {
         if let Some(r) = sys::window_rect(self.hwnd) {
-            let mut st = self.shared.settings.lock().unwrap();
+            let mut st = Settings::load();
             st.mixer_rect = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
             st.save();
         }
@@ -1146,6 +1155,7 @@ impl FlyoutView {
         // Открытие (pending) — как в egui-версии: место, въезд, первый кадр под плащом.
         let opening = self.shared.pending.lock().unwrap().take();
         if let Some((anchor, by_click)) = opening {
+            self.shared.reload_visibility();
             self.end_osd();
             self.spot = Some(Spot::at(anchor));
             self.by_click = by_click;
@@ -1219,11 +1229,12 @@ impl FlyoutView {
         self.osd_reveal = false;
     }
 
-    /// Окно микшера — отдельный процесс и читает настройки при запуске: цвет значка перечитывается
-    /// из файла, когда окно получает фокус.
-    fn follow_icon_color(&mut self, focused: bool) {
+    /// Отдельный процесс подхватывает изменения из трея при возврате фокуса.
+    fn follow_mixer_settings(&mut self, focused: bool) {
         if focused && !self.had_focus {
-            let color = Settings::load().tray_color;
+            let settings = Settings::load();
+            let color = settings.tray_color;
+            *self.shared.settings.lock().unwrap() = settings;
             if self.icon_color != Some(color) {
                 sys::set_window_icon(self.hwnd, color);
                 self.icon_color = Some(color);
@@ -1464,6 +1475,67 @@ fn app_name(a: &AudioApp) -> String {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Source {
+    Device(String),
+    App(String),
+}
+
+impl Source {
+    fn hidden(&self, settings: &Settings) -> bool {
+        match self {
+            Self::Device(id) => settings.hidden_devices.contains(id),
+            Self::App(exe) => settings.hidden_apps.contains(exe),
+        }
+    }
+
+    fn set_hidden(&self, settings: &mut Settings, hide: bool) {
+        let (keys, key) = match self {
+            Self::Device(id) => (&mut settings.hidden_devices, id),
+            Self::App(exe) => (&mut settings.hidden_apps, exe),
+        };
+        if hide {
+            keys.insert(key.clone());
+        } else {
+            keys.remove(key);
+        }
+    }
+}
+
+/// Одна строка на программу, даже если звук идёт сразу на несколько устройств.
+fn source_groups(all: &Snapshot, st: &Settings) -> Vec<(T, Vec<(Source, String)>)> {
+    let mut groups = Vec::new();
+    for (flow, title) in [(Flow::Render, T::OutputDevices), (Flow::Capture, T::InputDevices)] {
+        let rows = of_flow(all, flow).into_iter().map(|d| (Source::Device(d.id.clone()), d.name.clone())).collect();
+        groups.push((title, rows));
+    }
+    let mut seen = BTreeSet::new();
+    let mut apps = Vec::new();
+    for app in all.devices.iter().flat_map(shown_apps) {
+        if seen.insert(&app.key.exe) {
+            apps.push((Source::App(app.key.exe.clone()), app_name(app)));
+        }
+    }
+    for exe in &st.hidden_apps {
+        if seen.insert(exe) {
+            let name =
+                if exe == "system" { T::SystemSounds.get() } else { exe.rsplit(['\\', '/']).next().unwrap_or(exe) };
+            apps.push((Source::App(exe.clone()), name.to_string()));
+        }
+    }
+    apps.sort_by_cached_key(|(_, name)| name.to_lowercase());
+    groups.push((T::TabApps, apps));
+    let disconnected = st
+        .hidden_devices
+        .iter()
+        .filter(|id| !all.devices.iter().any(|d| &d.id == *id))
+        .map(|id| (Source::Device(id.clone()), id.clone()))
+        .collect();
+    groups.push((T::NotConnected, disconnected));
+    groups.retain(|(_, rows)| !rows.is_empty());
+    groups
+}
+
 /// Сначала активные сеансы, затем известные программы без текущего сеанса.
 fn app_choices(snapshot: &Snapshot, s: &Settings) -> Vec<(String, String)> {
     let mut apps = rules::running_apps(snapshot);
@@ -1573,7 +1645,7 @@ impl FlyoutView {
     fn on_activation(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
         let focused = window.is_window_active();
         if self.mixer {
-            self.follow_icon_color(focused);
+            self.follow_mixer_settings(focused);
             return;
         }
         if focused {
@@ -2590,8 +2662,7 @@ impl FlyoutView {
     // ── Меню строк ──────────────────────────────────────────────────────────
 
     fn open_device_menu(&mut self, dev_id: &str, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        let Ok(snap) = self.control.snapshot() else { return };
-        let Some(d) = snap.devices.iter().find(|d| d.id == dev_id) else { return };
+        let Some(d) = self.all.devices.iter().find(|d| d.id == dev_id) else { return };
         let data = MenuData {
             key: dev_id.to_string(),
             is_default: d.is_default,
@@ -2606,7 +2677,8 @@ impl FlyoutView {
     }
 
     fn open_app_menu(&mut self, app_key: &AppKey, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let snap = &self.all;
+        let visible = self.shared.visible(&self.all);
+        let snap = &visible;
         let Some(d) = snap.devices.iter().find(|d| d.id == app_key.device) else { return };
         let Some(a) = d.apps.iter().find(|a| &a.key == app_key) else { return };
         if a.system {
@@ -2694,9 +2766,7 @@ impl FlyoutView {
                     let _ = self.control.set_muted(Target::Device(data.key.clone()), !data.muted);
                 }
                 4 => {
-                    let mut st = self.shared.settings.lock().unwrap();
-                    st.hidden_devices.insert(data.key.clone());
-                    st.save();
+                    self.set_hidden(&Source::Device(data.key.clone()), true);
                 }
                 _ => {}
             },
@@ -2740,9 +2810,7 @@ impl FlyoutView {
                 if idx == index
                     && let Some(k) = &key
                 {
-                    let mut st = self.shared.settings.lock().unwrap();
-                    st.hidden_apps.insert(k.exe.clone());
-                    st.save();
+                    self.set_hidden(&Source::App(k.exe.clone()), true);
                 }
                 if let Some(MenuAction::Move(to)) = action
                     && let Some(k) = &key
@@ -3448,7 +3516,7 @@ impl FlyoutView {
             self.root_focus_done = true;
             window.focus(&root_focus, cx);
         }
-        self.follow_icon_color(window.is_window_active());
+        self.follow_mixer_settings(window.is_window_active());
         let log = self.shared.settings.lock().unwrap().log_scale;
         let Ok(all) = self.control.snapshot() else { return div().size_full().bg(palette.bg).into_any_element() };
         let all = demo_snapshot().unwrap_or(all);
@@ -3538,6 +3606,15 @@ impl FlyoutView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut groups = div().flex().flex_row().items_start().gap(px(MIXER_GROUP_GAP));
+        if snapshot.devices.is_empty() {
+            return div()
+                .w(px(300.0))
+                .child(Self::help_text(
+                    palette,
+                    if self.all.devices.is_empty() { T::NoSources } else { T::SourcesHidden },
+                ))
+                .into_any_element();
+        }
         for (label, devs) in [(T::Output, outputs(snapshot)), (T::Input, of_flow(snapshot, Flow::Capture))] {
             if devs.is_empty() {
                 continue;
@@ -4284,6 +4361,57 @@ impl FlyoutView {
         cx.notify();
     }
 
+    fn set_hidden(&self, source: &Source, hide: bool) {
+        let mut st = self.shared.settings.lock().unwrap();
+        if self.mixer {
+            *st = Settings::load();
+        }
+        source.set_hidden(&mut st, hide);
+        st.save();
+        drop(st);
+        self.shared.request_repaint();
+    }
+
+    fn source_row(
+        &mut self,
+        palette: Palette,
+        source: Source,
+        name: String,
+        hidden: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = match &source {
+            Source::Device(id) => format!("hidden-dev-{id}"),
+            Source::App(exe) => format!("hidden-app-{exe}"),
+        };
+        let label = if hidden { T::Show } else { T::Hide };
+        let button = Button::ghost_at(palette, ElementId::Name(id.clone().into()), label.get().to_string())
+            .focus(self.focus_for(&id, cx))
+            .on_click(cx, move |this, _w, cx| {
+                this.set_hidden(&source, !hidden);
+                cx.notify();
+            });
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .py(px(2.0))
+            .flex_none()
+            .child(
+                div()
+                    .id(ElementId::Name(format!("label-{id}").into()))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .tooltip(tip(name.clone()))
+                    .font(font_ui(13.0))
+                    .text_size(px(13.0))
+                    .text_color(if hidden { palette.weak } else { palette.text })
+                    .child(div().truncate().child(name)),
+            )
+            .child(button)
+            .into_any_element()
+    }
+
     fn settings_page(&mut self, palette: Palette, scale: f32, cx: &mut Context<Self>) -> AnyElement {
         let st = self.shared.settings.lock().unwrap().clone();
         let mut col = div().flex().flex_col();
@@ -4314,6 +4442,8 @@ impl FlyoutView {
                     3 => SettingsTab::Hidden,
                     _ => SettingsTab::Look,
                 };
+                this.page_scroll.set_offset(Default::default());
+                this.help = None;
                 cx.notify();
             },
         ));
@@ -4544,68 +4674,29 @@ impl FlyoutView {
                     ));
             }
             SettingsTab::Hidden => {
-                if st.hidden_apps.is_empty() && st.hidden_devices.is_empty() {
-                    body = body.child(
-                        div()
-                            .font(font_ui(13.0))
-                            .text_size(px(13.0))
-                            .text_color(palette.weak)
-                            .child(T::NothingHidden.get().to_string()),
-                    );
+                let groups = source_groups(&self.all, &st);
+                if groups.is_empty() {
+                    body = body.child(Self::help_text(palette, T::NoSources));
                 }
-                let all = self.all.clone();
-                for exe in st.hidden_apps.iter() {
-                    let name = all
-                        .devices
-                        .iter()
-                        .flat_map(|d| &d.apps)
-                        .find(|a| &a.key.exe == exe)
-                        .map(app_name)
-                        .unwrap_or_else(|| exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_string());
-                    let exe_c = exe.clone();
-                    let btn = div()
-                        .child(
-                            Button::ghost_at(
-                                palette,
-                                ElementId::Name(SharedString::from(format!("hidden-app-{exe}"))),
-                                T::Show.get().to_string(),
-                            )
-                            .focus(self.focus_for(&format!("hidden-app:{exe}"), cx))
-                            .on_click(cx, move |this, _w, cx| {
-                                let mut s = this.shared.settings.lock().unwrap();
-                                s.hidden_apps.remove(&exe_c);
-                                s.save();
-                                cx.notify();
-                            }),
-                        )
-                        .into_any_element();
-                    body = body.child(self.setting_row(palette, &name, btn));
-                }
-                for id in st.hidden_devices.iter() {
-                    let name = all
-                        .devices
-                        .iter()
-                        .find(|d| &d.id == id)
-                        .map(|d| d.name.clone())
-                        .unwrap_or_else(|| T::NotConnected.get().to_string());
-                    let id_c = id.clone();
-                    let btn = div()
-                        .child(
-                            Button::ghost_at(
-                                palette,
-                                ElementId::Name(SharedString::from(format!("hidden-dev-{id}"))),
-                                T::Show.get().to_string(),
-                            )
-                            .focus(self.focus_for(&format!("hidden-dev:{id}"), cx))
-                            .on_click(cx, move |this, _w, cx| {
-                                let mut s = this.shared.settings.lock().unwrap();
-                                s.hidden_devices.remove(&id_c);
-                                s.save();
-                                cx.notify();
-                            }),
-                        )
-                        .into_any_element();
-                    body = body.child(self.setting_row(palette, &name, btn));
+                for (i, (title, rows)) in groups.into_iter().enumerate() {
+                    let mut header = div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(self.section_label_el(palette, title.get()));
+                    if i == 0 {
+                        header = header.child(self.info_button(palette, "visibility-help", T::Hidden.get(), cx));
+                    } else {
+                        header = header.pt(px(8.0));
+                    }
+                    body = body.child(header);
+                    if i == 0 && self.help == Some("visibility-help") {
+                        body = body.child(Self::help_text(palette, T::VisibilityHelp));
+                    }
+                    for (source, name) in rows {
+                        let hidden = source.hidden(&st);
+                        body = body.child(self.source_row(palette, source, name, hidden, cx));
+                    }
                 }
             }
         }
@@ -6287,7 +6378,12 @@ impl Render for FlyoutView {
             let expanded = self.shared.expanded();
             let ins = if expanded { of_flow(&snapshot, Flow::Capture) } else { Vec::new() };
             if outs.is_empty() && ins.is_empty() {
-                body_col = body_col.child(div().px(px(PAD_X)).child(self.note_row(palette, T::NoDevices.get())));
+                let note = if self.all.devices.iter().any(|d| d.flow == Flow::Render || expanded) {
+                    T::SourcesHidden
+                } else {
+                    T::NoDevices
+                };
+                body_col = body_col.child(div().px(px(PAD_X)).child(self.note_row(palette, note.get())));
             }
             if !outs.is_empty() {
                 body_col = body_col.child(self.section(
@@ -6395,6 +6491,46 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn visibility_keeps_one_row_per_app_and_restores_all_sessions() {
+        let mut mic = dev("mic", true, 1);
+        mic.flow = Flow::Capture;
+        let all = Snapshot { can_route: true, devices: vec![dev("out", true, 1), mic] };
+        let mut settings = Settings::default();
+        let app = Source::App("0.exe".into());
+        let input = Source::Device("mic".into());
+        app.set_hidden(&mut settings, true);
+        input.set_hidden(&mut settings, true);
+        let mut saved = Settings::parse(&settings.format());
+        let groups = source_groups(&all, &saved);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[2].1.len(), 1);
+        assert_eq!(groups[2].1[0].0, app);
+        let filtered = model::visible(&all, &saved.hidden_apps, &saved.hidden_devices);
+        assert_eq!(filtered.devices.len(), 1);
+        assert!(filtered.devices[0].apps.is_empty());
+        input.set_hidden(&mut saved, false);
+        let filtered = model::visible(&all, &saved.hidden_apps, &saved.hidden_devices);
+        assert!(filtered.devices.iter().all(|d| d.apps.is_empty()));
+        app.set_hidden(&mut saved, false);
+        assert_eq!(model::visible(&all, &saved.hidden_apps, &saved.hidden_devices), all);
+    }
+
+    #[test]
+    fn disconnected_sources_can_be_shown_without_an_audio_session() {
+        let mut settings = Settings::parse("hide_device=offline\nhide_app=system\nhide_app=player.exe\n");
+        let all = Snapshot::default();
+        let groups = source_groups(&all, &settings);
+        assert_eq!(groups.len(), 2);
+        for (_, rows) in groups {
+            for (source, _) in rows {
+                assert!(source.hidden(&settings));
+                source.set_hidden(&mut settings, false);
+            }
+        }
+        assert!(source_groups(&all, &settings).is_empty());
     }
 
     #[test]

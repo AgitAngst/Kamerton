@@ -217,7 +217,10 @@ Kamerton берёт `anvil-gpui` (GPUI 0.3.0 + `gpui_platform`) и `anvil-update
 - Тема и язык из `settings.txt` (`theme`, `lang`); `KAMERTON_THEME`/`KAMERTON_LANG` важнее — для снимков.
   Смена на странице — сразу: `texts::apply` и обновление `KitSettings` набора (тема и язык).
 - Скрытое — `hidden_apps`/`hidden_devices`; окно и микшер рисуют `Shared::visible` (снимок без скрытого,
-  `model::visible`), меню значка пропускает скрытые устройства.
+  `model::visible`), меню значка пропускает скрытые устройства. Для вкладки «Скрытое» `source_groups`
+  берёт полный снимок и добавляет отсутствующие записи из `hide_device` и `hide_app`. Окно из трея
+  и меню значка перечитывают фильтры при открытии, отдельный микшер — при возврате фокуса.
+  При сохранении `mixer_rect` микшер читает актуальный файл, чтобы не затереть изменения из трея.
 - Шкала — `model::to_pos`/`from_pos` (квадрат); ползунок набора получает её из настроек (`log_scale`) при построении строки.
 - Анимация — `FlyoutView::layout` со сдвигом от края панели задач, кривая `ease_out` набора GPUI,
   флаг Windows — `anvil_gpui::motion::animations_enabled`.

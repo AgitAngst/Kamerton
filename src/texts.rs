@@ -126,7 +126,9 @@ pub enum T {
     MenuRestart,
 
     Hidden,
-    NothingHidden,
+    VisibilityHelp,
+    NoSources,
+    SourcesHidden,
     Show,
     Hide,
     MixerApp,
@@ -197,7 +199,7 @@ pub enum T {
 
 impl T {
     #[cfg(test)]
-    pub const ALL: [T; 155] = [
+    pub const ALL: [T; 157] = [
         T::NoApps,
         T::Mute,
         T::Unmute,
@@ -288,7 +290,9 @@ impl T {
         T::MenuUpdate,
         T::MenuRestart,
         T::Hidden,
-        T::NothingHidden,
+        T::VisibilityHelp,
+        T::NoSources,
+        T::SourcesHidden,
         T::Show,
         T::Hide,
         T::MixerApp,
@@ -479,7 +483,12 @@ impl T {
 
             T::Portable => ("Переносная копия: настройки рядом с exe", "Portable copy: settings next to the exe"),
             T::Hidden => ("Скрытое", "Hidden"),
-            T::NothingHidden => ("Ничего не скрыто", "Nothing is hidden"),
+            T::VisibilityHelp => (
+                "Скрытие не выключает звук. Устройство скрывается вместе с его программами. Чтобы вернуть строку, нажмите «Показать».",
+                "Hiding does not mute audio. Hiding a device also hides its apps. Select Show to restore a row.",
+            ),
+            T::NoSources => ("Нет источников звука", "No audio sources"),
+            T::SourcesHidden => ("Вернуть: Настройки → Скрытое", "Restore in Settings → Hidden"),
             T::Show => ("Показать", "Show"),
             T::Hide => ("Скрыть", "Hide"),
             T::MixerApp => ("Микшер Kamerton", "Kamerton mixer"),

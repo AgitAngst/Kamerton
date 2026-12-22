@@ -3,6 +3,17 @@
 All notable changes to Kamerton are documented here.
 Versions before 1.5.0 are on the GitHub Releases page (release notes of each tag).
 
+## 1.7.0 — 2026-12-22
+
+- Manage playback devices, microphones and apps directly in Settings → Hidden. Hide or
+  restore a source without changing Windows volume, routing or default devices.
+- List each app once across audio sessions. Keep hidden apps and disconnected devices
+  available for restoration after a restart.
+- Omit hidden devices from routing choices and the tray menu. Show where to restore sources
+  when all devices are hidden.
+- Refresh the standalone mixer when it regains focus. Preserve visibility changes made
+  from the tray when saving the mixer window position.
+
 ## 1.6.2 — 2026-12-22
 
 - Choose an app before creating a Per app rule. The picker lists active playback sessions

@@ -904,6 +904,7 @@ fn adjust_default(hwnd: HWND, delta: f32) {
 
 unsafe fn show_menu(hwnd: HWND, x: i32, y: i32) {
     let ctx = CTX.get().expect("tray context");
+    ctx.shared.reload_visibility();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let Ok(panels) = CreatePopupMenu() else { return };

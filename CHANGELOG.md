@@ -3,7 +3,15 @@
 All notable changes to Kamerton are documented here.
 Versions before 1.5.0 are on the GitHub Releases page (release notes of each tag).
 
-## 1.6.0 — Unreleased
+## 1.6.1 — 2026-12-22
+
+- Optimize release builds for size by default, including local packages and GitHub releases.
+  With full LTO, one code generation unit and stripped symbols, the new profile reduced
+  the local Windows x64 executable from 20,047,872 to 9,073,152 bytes on the same source.
+- Abort the process on a Rust panic after the panic hook runs, including on background
+  threads. Release builds skip stack unwinding. Debug builds keep their previous behavior.
+
+## 1.6.0 — 2026-12-22
 
 - Show compact device names beside routed apps. Similar headphone models remain distinguishable
   before hovering. Tab to the app slider to reveal the longer name.

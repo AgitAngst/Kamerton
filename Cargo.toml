@@ -1,6 +1,6 @@
 [package]
 name = "kamerton"
-version = "1.6.0"
+version = "1.6.1"
 edition = "2024"
 description = "Tray volume mixer for Windows"
 license = "MIT"
@@ -57,5 +57,8 @@ windows = { version = "0.62.2", features = [
 winresource = "0.1"
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

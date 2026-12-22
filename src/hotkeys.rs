@@ -165,7 +165,19 @@ impl Slot {
             .chain(s.device_vol_hotkeys.iter().map(|((a, id), &c)| (Self::DeviceVol(*a, id.clone()), c)))
     }
 
-    /// Проверяем именно пару Windows: например, Plus и Equals дают один VK.
+    /// Сравниваем пару Windows: например, Plus и Equals дают один VK.
+    pub fn transfer(&self, s: &Settings, combo: Combo) -> Option<Transfer> {
+        let mut owners =
+            Self::bindings(s).filter(|(slot, c)| slot != self && (c.mods(), c.vk()) == (combo.mods(), combo.vk()));
+        let (source, _) = owners.next()?;
+        // Не предлагаем удалять несколько записей из вручную отредактированного файла.
+        if owners.next().is_some() {
+            return None;
+        }
+        let previous = Self::bindings(s).find(|(slot, _)| slot == self).map(|(_, c)| c);
+        Some(Transfer { source, target: self.clone(), previous, combo })
+    }
+
     pub fn assign(
         &self,
         s: &mut Settings,
@@ -181,6 +193,11 @@ impl Slot {
                 return Err(Conflict::Unavailable);
             }
         }
+        self.set_binding(s, new);
+        Ok(())
+    }
+
+    fn set_binding(&self, s: &mut Settings, new: Option<Combo>) {
         fn set<K: Ord>(map: &mut std::collections::BTreeMap<K, Combo>, key: K, new: Option<Combo>) {
             if let Some(c) = new {
                 map.insert(key, c);
@@ -194,20 +211,63 @@ impl Slot {
             Self::Device(id) => set(&mut s.device_hotkeys, id.clone(), new),
             Self::DeviceVol(a, id) => set(&mut s.device_vol_hotkeys, (*a, id.clone()), new),
         }
-        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transfer {
+    pub source: Slot,
+    pub target: Slot,
+    pub previous: Option<Combo>,
+    pub combo: Combo,
+}
+
+pub enum Request {
+    Assign(Slot, Option<Combo>),
+    Transfer(Transfer),
+}
+
+impl Request {
+    pub fn target(&self) -> &Slot {
+        match self {
+            Self::Assign(slot, _) => slot,
+            Self::Transfer(t) => &t.target,
+        }
+    }
+
+    pub fn apply(&self, s: &mut Settings, register: impl FnOnce(Combo) -> bool) -> Result<bool, Conflict> {
+        match self {
+            Self::Assign(slot, new) => {
+                slot.assign(s, *new, register)?;
+                Ok(new.is_some())
+            }
+            Self::Transfer(t) => {
+                // За время подтверждения могли измениться обе стороны переноса.
+                if t.target.transfer(s, t.combo).as_ref() != Some(t) {
+                    return Err(Conflict::Changed);
+                }
+                if !register(t.combo) {
+                    return Err(Conflict::Unavailable);
+                }
+                t.source.set_binding(s, None);
+                t.target.set_binding(s, Some(t.combo));
+                Ok(true)
+            }
+        }
     }
 }
 
 #[derive(Clone, Copy)]
 pub enum Conflict {
     Duplicate,
+    Changed,
     Unavailable,
     Invalid,
 }
 
 #[derive(Default)]
 pub struct Edit {
-    pub pending: Option<(Slot, Option<Combo>)>,
+    pub pending: Option<Request>,
     pub error: Option<Conflict>,
 }
 
@@ -482,6 +542,46 @@ pub fn next_output<'a>(ids: &[&'a str], current: Option<&str>, forward: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_media_key_only_after_registration() {
+        let mut s = Settings::parse(concat!(
+            "devvolkey.louder.old=Shift+VolumeUp\ndevvolkey.quieter.old=Shift+VolumeDown\n",
+            "devvolkey.louder.new=Alt+VolumeUp\nhotkey.open=F1\n"
+        ));
+        let before = s.format();
+        let combo = Combo::parse("Shift+VolumeUp").unwrap();
+        let target = Slot::DeviceVol(AppAction::Louder, "new".into());
+        let t = target.transfer(&s, combo).unwrap();
+        assert_eq!(t.source, Slot::DeviceVol(AppAction::Louder, "old".into()));
+        assert_eq!(t.previous, Combo::parse("Alt+VolumeUp"));
+        assert_eq!(s.format(), before);
+        let request = Request::Transfer(t);
+        assert!(matches!(request.apply(&mut s, |_| false), Err(Conflict::Unavailable)));
+        assert_eq!(s.format(), before);
+        assert!(matches!(request.apply(&mut s, |c| c == combo), Ok(true)));
+        let saved = Settings::parse(&s.format());
+        assert_eq!(Slot::bindings(&saved).count(), 3);
+        assert!(Slot::bindings(&saved).any(|(slot, c)| slot == target && c == combo));
+        assert!(saved.format().contains("devvolkey.quieter.old=Shift+VolumeDown"));
+        assert!(saved.format().contains("hotkey.open=F1"));
+        assert!(target.transfer(&saved, combo).is_none());
+    }
+
+    #[test]
+    fn stale_confirmation_never_overwrites_new_bindings() {
+        let mut s = Settings::parse("apphotkey.mute.demo.exe=F2\n");
+        let target = Slot::Device("demo".into());
+        let t = target.transfer(&s, Combo::parse("F2").unwrap()).unwrap();
+        for changed in [&target, &t.source] {
+            changed.set_binding(&mut s, Combo::parse("F3"));
+            let before = s.format();
+            let result = Request::Transfer(t.clone()).apply(&mut s, |_| panic!("stale request"));
+            assert!(matches!(result, Err(Conflict::Changed)));
+            assert_eq!(s.format(), before);
+            target.set_binding(&mut s, None);
+        }
+    }
 
     #[test]
     fn rejected_replacement_preserves_previous_binding() {

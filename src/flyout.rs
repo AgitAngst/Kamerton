@@ -29,7 +29,7 @@ use anvil_gpui::{
 
 use crate::audio::{App as AudioApp, AppKey, Audio, Control, Device, Flow, Roles, Snapshot, Target, model};
 use crate::config::{IconColor, LangPref, Settings, ThemePref, TrayIcon};
-use crate::hotkeys::{Action, AppAction, Combo, Conflict, Edit, Slot};
+use crate::hotkeys::{Action, AppAction, Combo, Conflict, Edit, Request, Slot, Transfer};
 use crate::icons::{self, DeviceKind};
 use crate::mark::{self, MarkScene};
 use crate::mark_render;
@@ -787,6 +787,7 @@ pub struct FlyoutView {
     focus_app: Option<String>,
     deleting_app: Option<String>,
     capture: Option<Slot>,
+    transfer: Option<Transfer>,
     /// Нажатая при записи медиа-клавиша (хук клавиатуры положил её сюда и разбудил ворота).
     media_press: Arc<Mutex<Option<Combo>>>,
     /// Останов хука медиа-клавиш: флаг для потока хука.
@@ -921,6 +922,7 @@ impl FlyoutView {
             deleting_app: None,
             deleting: None,
             capture: None,
+            transfer: None,
             media_press: Arc::new(Mutex::new(None)),
             hook_stop: Arc::new(AtomicBool::new(false)),
             hook_thread: None,
@@ -998,6 +1000,11 @@ impl FlyoutView {
         f.want_h = content_height(snapshot, f.shared.expanded());
         // Проверка вида: `KAMERTON_PAGE=hotkeys|profiles|rules|settings` — сразу страница.
         match std::env::var("KAMERTON_PAGE").as_deref() {
+            Ok("reassign") if std::env::var_os("KAMERTON_SNAP").is_some() => {
+                f.page = Page::Hotkeys;
+                let demo = Settings::parse("devvolkey.louder.demo=Shift+VolumeUp\nhotkey.louder=F9\n");
+                f.transfer = Slot::Global(Action::Louder).transfer(&demo, Combo::parse("Shift+VolumeUp").unwrap());
+            }
             Ok("hotkeys") => {
                 f.page = Page::Hotkeys;
                 f.hotkeys_tab = match std::env::var("KAMERTON_TAB").as_deref() {
@@ -1323,6 +1330,7 @@ impl FlyoutView {
 
     /// Запись сочетания: обычный захват (трей снимает свои сочетания, пока `capturing`).
     fn stop_capture(&mut self) {
+        self.transfer = None;
         self.media_press.lock().unwrap().take();
         self.shared.hotkey_edit.lock().unwrap().error = None;
         if self.capture.take().is_some() {
@@ -1333,6 +1341,7 @@ impl FlyoutView {
     }
 
     fn start_capture(&mut self, slot: Slot) {
+        self.transfer = None;
         self.deleting_app = None;
         let mut edit = self.shared.hotkey_edit.lock().unwrap();
         if edit.pending.is_none() {
@@ -1375,16 +1384,29 @@ impl FlyoutView {
         self.media_press.lock().unwrap().take();
         self.shared.capturing.store(false, Ordering::SeqCst);
         self.stop_media_hook();
+        self.transfer = new.and_then(|combo| slot.transfer(&self.shared.settings.lock().unwrap(), combo));
+        if self.transfer.is_some() {
+            self.page_scroll.set_offset(Default::default());
+            // После захвата вернуть прежние регистрации, пока пользователь решает.
+            self.shared.hotkey_edit.lock().unwrap().error = None;
+            crate::tray::reload_hotkeys();
+            self.shared.request_repaint();
+            return;
+        }
+        self.submit_hotkey(Request::Assign(slot, new));
+    }
+
+    fn submit_hotkey(&mut self, request: Request) {
         let mut edit = self.shared.hotkey_edit.lock().unwrap();
         edit.error = None;
         if self.standalone {
             let mut s = self.shared.settings.lock().unwrap();
-            match slot.assign(&mut s, new, |_| true) {
-                Ok(()) => s.save(),
+            match request.apply(&mut s, |_| true) {
+                Ok(_) => s.save(),
                 Err(e) => edit.error = Some(e),
             }
         } else {
-            edit.pending = Some((slot, new));
+            edit.pending = Some(request);
             drop(edit);
             crate::tray::reload_hotkeys();
             self.shared.request_repaint();
@@ -1826,7 +1848,7 @@ impl FlyoutView {
         }
         if key.eq_ignore_ascii_case("escape") && !self.mixer {
             cx.stop_propagation();
-            if self.deleting_app.take().is_some() || self.deleting.take().is_some() {
+            if self.transfer.take().is_some() || self.deleting_app.take().is_some() || self.deleting.take().is_some() {
                 cx.notify();
             } else if self.page == Page::Mixer {
                 self.close(window);
@@ -5266,7 +5288,7 @@ impl FlyoutView {
     fn remove_app_keys(&mut self, exe: &str) {
         self.stop_capture();
         let mut edit = self.shared.hotkey_edit.lock().unwrap();
-        if matches!(&edit.pending, Some((Slot::App(_,app),_)) if app == exe) {
+        if matches!(edit.pending.as_ref().map(Request::target), Some(Slot::App(_,app)) if app == exe) {
             edit.pending = None;
         }
         let mut s = self.shared.settings.lock().unwrap();
@@ -5311,6 +5333,83 @@ impl FlyoutView {
         })
     }
 
+    fn transfer_prompt(
+        &mut self,
+        palette: Palette,
+        snapshot: &Snapshot,
+        t: &Transfer,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let describe = |slot: &Slot| match slot {
+            Slot::Global(a) => format!("{} · {}", T::TabGeneral.get(), action_text(*a)),
+            Slot::App(a, exe) => {
+                let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+                format!("{name} · {}", app_action_text(*a))
+            }
+            Slot::Device(id) | Slot::DeviceVol(_, id) => {
+                let name = snapshot
+                    .devices
+                    .iter()
+                    .find(|d| d.id == *id)
+                    .map(|d| d.name.as_str())
+                    .unwrap_or_else(|| T::MissingDevice.get());
+                let action = match slot {
+                    Slot::DeviceVol(a, _) => app_action_text(*a),
+                    _ => T::MakeDefaultShort.get(),
+                };
+                format!("{name} · {action}")
+            }
+        };
+        let mut prompt = div()
+            .min_h(px(HK_BODY_H))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .pt(px(10.0))
+            .font(font_ui(13.5))
+            .text_size(px(13.5))
+            .text_color(palette.text)
+            .child(div().font(font_semibold(14.0)).text_size(px(14.0)).child(format!(
+                "{} {}?",
+                T::Reassign.get(),
+                t.combo.to_text()
+            )));
+        for (label, slot) in [(T::AssignedTo, &t.source), (T::NewAssignment, &t.target)] {
+            prompt = prompt.child(self.section_label_el(palette, label.get())).child(describe(slot));
+        }
+        if let Some(old) = t.previous {
+            prompt =
+                prompt.child(div().text_color(palette.weak).child(format!("{}: {}", T::Replaces.get(), old.to_text())));
+        }
+        prompt
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .pt(px(8.0))
+                    .child(
+                        Button::secondary(palette, "hk-cancel", T::Cancel.get())
+                            .focus(self.focus_for("hk-cancel", cx))
+                            .on_click(cx, |this, _, cx| {
+                                this.transfer = None;
+                                cx.notify();
+                            }),
+                    )
+                    .child(
+                        Button::primary(palette, "hk-reassign", T::Reassign.get())
+                            .focus(self.focus_for("hk-reassign", cx))
+                            .on_click(cx, |this, _, cx| {
+                                if let Some(t) = this.transfer.take() {
+                                    this.submit_hotkey(Request::Transfer(t));
+                                    cx.notify();
+                                }
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn hotkeys_page(&mut self, palette: Palette, snapshot: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
         let settings = self.shared.settings.lock().unwrap().clone();
         let mut col = div().flex().flex_col();
@@ -5345,6 +5444,9 @@ impl FlyoutView {
         ));
         col = col.child(div().h(px(6.0)).flex_none());
         let mut body = div().min_h(px(HK_BODY_H)).flex().flex_col();
+        if let Some(t) = self.transfer.clone() {
+            return col.child(self.transfer_prompt(palette, snapshot, &t, cx)).into_any_element();
+        }
         match self.hotkeys_tab {
             HotkeyTab::General => {
                 let groups: [(&str, Vec<Action>); 3] = [
@@ -5465,6 +5567,7 @@ impl FlyoutView {
         let error = self.shared.hotkey_edit.lock().unwrap().error;
         let (hint, color) = match error {
             Some(Conflict::Duplicate) => (T::DuplicateHotkey.get(), palette.danger),
+            Some(Conflict::Changed) => (T::HotkeyChanged.get(), palette.danger),
             Some(Conflict::Unavailable) => (T::UnavailableHotkey.get(), palette.danger),
             Some(Conflict::Invalid) => (T::InvalidHotkey.get(), palette.danger),
             None if self.capture.is_some() => (T::CaptureHint.get(), palette.weak),

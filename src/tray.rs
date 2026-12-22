@@ -150,13 +150,14 @@ fn register_hotkeys(hwnd: HWND) {
         };
         // Сначала пробуем новое сочетание. При отказе Windows восстановим прежнее из настроек.
         let mut registered = None;
-        if let Some((slot, new)) = edit.pending.take() {
-            match slot.assign(&mut settings, new, |c| register(&slot, c)) {
-                Ok(()) => {
+        if let Some(request) = edit.pending.take() {
+            let slot = request.target();
+            match request.apply(&mut settings, |c| register(slot, c)) {
+                Ok(bound_now) => {
                     settings.save();
-                    if new.is_some() {
+                    if bound_now {
                         free.insert(slot.key(), true);
-                        registered = Some(slot);
+                        registered = Some(slot.clone());
                     }
                 }
                 Err(e) => edit.error = Some(e),

@@ -63,6 +63,12 @@ pub enum T {
     CaptureHint,
     ClearHotkey,
     DuplicateHotkey,
+    Reassign,
+    AssignedTo,
+    NewAssignment,
+    Replaces,
+    MissingDevice,
+    HotkeyChanged,
     UnavailableHotkey,
     InvalidHotkey,
     Profiles,
@@ -204,7 +210,7 @@ pub enum T {
 
 impl T {
     #[cfg(test)]
-    pub const ALL: [T; 162] = [
+    pub const ALL: [T; 168] = [
         T::NoApps,
         T::Mute,
         T::Unmute,
@@ -235,6 +241,12 @@ impl T {
         T::CaptureHint,
         T::ClearHotkey,
         T::DuplicateHotkey,
+        T::Reassign,
+        T::AssignedTo,
+        T::NewAssignment,
+        T::Replaces,
+        T::MissingDevice,
+        T::HotkeyChanged,
         T::UnavailableHotkey,
         T::InvalidHotkey,
         T::Profiles,
@@ -403,6 +415,12 @@ impl T {
                 ("Esc — отмена, Delete или Backspace — сброс", "Esc to cancel, Delete or Backspace to clear")
             }
             T::ClearHotkey => ("Сбросить сочетание", "Clear shortcut"),
+            T::Reassign => ("Переназначить", "Reassign"),
+            T::AssignedTo => ("Сейчас", "Currently assigned to"),
+            T::NewAssignment => ("Новое назначение", "New assignment"),
+            T::Replaces => ("Заменит сочетание", "Replaces"),
+            T::MissingDevice => ("Недоступное устройство", "Unavailable device"),
+            T::HotkeyChanged => ("Назначения изменились. Повторите ввод.", "Shortcuts changed. Try again."),
             T::DuplicateHotkey => (
                 "Сочетание уже назначено в Kamerton. Выберите другое.",
                 "Already assigned in Kamerton. Choose another shortcut.",

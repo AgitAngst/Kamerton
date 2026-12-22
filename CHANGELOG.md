@@ -3,6 +3,12 @@
 All notable changes to Kamerton are documented here.
 Versions before 1.5.0 are on the GitHub Releases page (release notes of each tag).
 
+## 1.8.0 — 2026-12-22
+
+- Reassign a shortcut from a disconnected device, another device, an application or a global action directly in Hotkeys.
+- Review the current action, destination and any shortcut being replaced before confirming. Cancel with Escape or by switching tabs.
+- Keep both bindings intact if Windows rejects registration or either assignment changes before confirmation. Other shortcuts on the original device are preserved.
+
 ## 1.7.5 — 2026-12-22
 
 - Outline the entire app row on hover in the tray and standalone mixers, including

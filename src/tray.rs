@@ -292,6 +292,7 @@ fn react_to_changes(hwnd: HWND) {
     run_cmds(&ctx.control, rules::limit_cmds(&now, limit_device, &limit_apps));
     let Some(prev) = prev else { return };
     let mut events = model::diff(&prev, &now);
+    events.retain(|e| !matches!(e, Event::AppAdded(a) if model::moved_session(&prev, &now, a)));
     // Приглушённая громкость не память: события приглушённых программ профили не видят.
     if let Some(d) = DUCKER.lock().unwrap().as_ref() {
         events.retain(|e| match e {
@@ -304,6 +305,9 @@ fn react_to_changes(hwnd: HWND) {
     }
     let (cmds, dirty, profile, rule_cmds) = {
         let mut st = ctx.shared.settings.lock().unwrap();
+        if events.iter().any(|e| matches!(e, Event::AppAdded(_))) {
+            st.reload_mixer();
+        }
         let rule_cmds = rules::rule_cmds(&events, &now, &st.rules);
         let list = st.profiles.clone();
         let routes = st.app_routes.clone();
@@ -314,7 +318,17 @@ fn react_to_changes(hwnd: HWND) {
             routes: &routes,
         };
         let mut mem = std::mem::take(&mut st.memory);
-        let (cmds, dirty, profile) = profiles::react(&events, &now, &rules, &mut mem);
+        let (mut cmds, dirty, profile) = profiles::react(&events, &now, &rules, &mut mem);
+        for event in &events {
+            if let Event::AppAdded(a) = event
+                && a.pinned.is_none()
+                && let Some(id) = st.input_routes.get(&a.key.exe)
+                && now.devices.iter().any(|d| d.flow == Flow::Capture && d.id == a.key.device)
+                && now.devices.iter().any(|d| d.flow == Flow::Capture && d.id == *id)
+            {
+                cmds.push(Cmd::Move(a.key.clone(), Some(id.clone())));
+            }
+        }
         st.memory = mem;
         (cmds, dirty, profile, rule_cmds)
     };
@@ -323,11 +337,25 @@ fn react_to_changes(hwnd: HWND) {
             let _ = SetTimer(Some(hwnd), SAVE_TIMER, 2000, None);
         }
     }
+    let recheck = (!cmds.is_empty() || profile.is_some()) && !ctx.shared.settings.lock().unwrap().rules.is_empty();
     run_cmds(&ctx.control, cmds);
     if let Some(i) = profile {
         run_profile(&ctx.shared, &ctx.control, i);
     }
     // Правила идут после памяти и профилей: что задано правилом, побеждает.
+    let rule_cmds = if recheck && let Ok(after) = ctx.control.snapshot() {
+        let mut actual = events;
+        for event in &mut actual {
+            if let Event::AppAdded(app) = event
+                && let Some(current) = after.devices.iter().flat_map(|d| &d.apps).find(|a| a.key == app.key)
+            {
+                app.clone_from(current);
+            }
+        }
+        rules::rule_cmds(&actual, &after, &ctx.shared.settings.lock().unwrap().rules)
+    } else {
+        rule_cmds
+    };
     run_cmds(&ctx.control, rule_cmds);
 }
 

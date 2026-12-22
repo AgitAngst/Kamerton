@@ -82,7 +82,7 @@ impl Ducker {
                     out.push(Cmd::SetVolume(a.key.clone(), target));
                 }
             }
-        } else if !self.ducked.is_empty() {
+        } else if !self.ducked.is_empty() || !self.left_alone.is_empty() {
             let since = *self.quiet_since.get_or_insert(now);
             if now - since >= HOLD {
                 out.extend(self.release_all(s));
@@ -206,6 +206,8 @@ mod tests {
         assert!(d.tick(0.5, &user, &peaks(0.4), &cfg).is_empty());
         assert!(!d.is_ducked(&key("music.exe")), "пользователь поменял сам — программа забыта");
         assert!(d.tick(5.0, &user, &peaks(0.0), &cfg).is_empty(), "возвращать нечего");
+        d.tick(7.0, &user, &peaks(0.0), &cfg);
+        assert_eq!(d.tick(8.0, &user, &peaks(0.4), &cfg), vec![Cmd::SetVolume(key("music.exe"), 0.15)]);
     }
 
     #[test]

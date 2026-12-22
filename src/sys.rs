@@ -260,8 +260,6 @@ pub fn place_normal(raw: isize, r: [i32; 4]) {
 
 /// Подогнать окно под размер содержимого `[ширина, высота]` (физические пиксели клиентской части):
 /// не больше рабочей области монитора; `keep_on_screen` — сдвинуть, чтобы окно не вылезало за край.
-/// С GPUI размер ставит `Window::resize`; функция осталась для совместимости и ручных вызовов.
-#[allow(dead_code)]
 pub fn fit_client(raw: isize, client: [i32; 2], keep_on_screen: bool) {
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
     let Some(win) = window_rect(raw) else { return };

@@ -55,6 +55,7 @@ pub(crate) enum Command {
     AdjustDefault(f32, Reply<Result<f32, AudioError>>),
     Peaks(Reply<Vec<(Target, f32)>>),
     Snapshot(Reply<Snapshot>),
+    RefreshRoutes,
     SetDefault(String, Roles, Reply<Result<(), AudioError>>),
     MoveApp(AppKey, Option<String>, Reply<Result<(), AudioError>>),
     SetBalance(String, f32, Reply<Result<(), AudioError>>),
@@ -220,6 +221,10 @@ impl Control {
     /// Пересоздать ядро (вернулись в сеанс Windows и т. п.).
     pub fn reset(&self) {
         let _ = self.tx.send(Msg::Reset);
+    }
+
+    pub fn refresh_routes(&self) {
+        let _ = self.tx.send(Msg::Do(Command::RefreshRoutes));
     }
 
     /// Баланс стереоустройства: −1 — только левый, 1 — только правый.
@@ -389,11 +394,14 @@ fn handle(engine: &mut win::Engine, msg: Msg, marks: &mut Marks) -> bool {
         Msg::Do(Command::SetBalance(id, b, r)) => {
             let _ = r.send(engine.set_balance(&id, b));
         }
+        Msg::Do(Command::RefreshRoutes) => {
+            engine.refresh_routes();
+            marks.sessions = true;
+        }
         Msg::Do(Command::MoveApp(key, to, r)) => {
             let result = engine.move_app(&key, to.as_deref());
-            if result.is_ok() {
-                marks.sessions = true;
-            }
+            // Даже при ошибке часть процессов уже могла сменить устройство.
+            marks.sessions = true;
             let _ = r.send(result);
         }
         Msg::Quit => return false,

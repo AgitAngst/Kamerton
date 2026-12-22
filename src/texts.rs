@@ -96,6 +96,8 @@ pub enum T {
     RouteMissing,
     RouteFailed,
     RouteSaved,
+    RouteSession,
+    CloseDetails,
     DuckHelp,
     Osd,
     Autostart,
@@ -202,7 +204,7 @@ pub enum T {
 
 impl T {
     #[cfg(test)]
-    pub const ALL: [T; 160] = [
+    pub const ALL: [T; 162] = [
         T::NoApps,
         T::Mute,
         T::Unmute,
@@ -266,6 +268,8 @@ impl T {
         T::RouteMissing,
         T::RouteFailed,
         T::RouteSaved,
+        T::RouteSession,
+        T::CloseDetails,
         T::DuckHelp,
         T::Osd,
         T::Autostart,
@@ -449,9 +453,11 @@ impl T {
             T::RouteMissing => ("Нет другого устройства для переноса", "No other device to move to"),
             T::RouteFailed => ("Windows не подтвердила назначение", "Windows did not confirm the route"),
             T::RouteSaved => ("Назначено", "Assigned"),
+            T::RouteSession => ("Текущий сеанс", "Current session"),
+            T::CloseDetails => ("Закрыть", "Close"),
             T::RouteHelp => (
-                "Перетащите программу на устройство для смены выхода.",
-                "Drag an app onto a device to change its output.",
+                "Щелчок по имени — полный маршрут. Тяните имя или значок на другой выход.",
+                "Click the app name for route details. Drag its name or icon to another output.",
             ),
             T::DuckHelp => (
                 "Пока звучит главная программа, Kamerton снижает громкость остальных. Потом возвращает прежний уровень.",

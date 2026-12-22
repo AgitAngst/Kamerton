@@ -3,6 +3,21 @@
 All notable changes to Kamerton are documented here.
 Versions before 1.5.0 are on the GitHub Releases page (release notes of each tag).
 
+## 1.7.3 — 2026-12-22
+
+- Click an app name, icon or route label to inspect the full current session and Windows
+  assignment. Show the assigned device even when playback is still using the previous one.
+- Track drag motion and release across the window. Exclude volume sliders, clip targets
+  to the visible list and distinguish a click from a drag. Demo drops now move the app.
+- Apply routing to distinct process IDs across devices of the same flow. Verify console
+  and multimedia assignments and refresh the route cache even after partial failure.
+- Remember microphone assignments separately from playback devices. Preserve mixer
+  changes during unrelated settings saves and refresh routes when switching windows.
+- Avoid reapplying startup rules when a session moves. Respect manual volume changes
+  during ducking and resume normal ducking on the next call.
+- Keep the standalone mixer within the work area, skip saving screenshot positions,
+  and offer app hotkey editing only in the tray window. Capture Alt+media shortcuts.
+
 ## 1.7.2 — 2026-12-22
 
 - Keep the flyout stationary when hovering over a route label. Show the full device name

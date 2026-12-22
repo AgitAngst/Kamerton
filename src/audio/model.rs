@@ -190,6 +190,19 @@ pub fn group(device: &str, sessions: &[RawSession]) -> Vec<App> {
     apps
 }
 
+/// Переезд сеанса на соседнее устройство не является запуском программы.
+/// Не меняем сам diff: подписчикам всё равно нужны обе строки.
+pub fn moved_session(old: &Snapshot, new: &Snapshot, app: &App) -> bool {
+    let Some(dest) = new.devices.iter().find(|d| d.id == app.key.device) else { return false };
+    old.devices.iter().any(|d| {
+        d.flow == dest.flow
+            && d.id != dest.id
+            && d.apps
+                .iter()
+                .any(|a| a.key.exe == app.key.exe && a.pids.iter().any(|pid| *pid != 0 && app.pids.contains(pid)))
+    })
+}
+
 /// События, которые переводят `old` в `new`. Пустой список — ничего не поменялось.
 pub fn diff(old: &Snapshot, new: &Snapshot) -> Vec<Event> {
     let mut out = Vec::new();
@@ -508,6 +521,20 @@ mod tests {
                 "device added   [out] b 50%",
             ]
         );
+    }
+
+    #[test]
+    fn routing_does_not_restart_an_app_or_cross_flows() {
+        let old =
+            Snapshot { can_route: true, devices: vec![device("a", group("a", &[session(1, Some("x.exe"), 1.0)]))] };
+        let mut new =
+            Snapshot { can_route: true, devices: vec![device("b", group("b", &[session(1, Some("x.exe"), 1.0)]))] };
+        assert!(moved_session(&old, &new, &new.devices[0].apps[0]));
+        new.devices[0].flow = Flow::Capture;
+        assert!(!moved_session(&old, &new, &new.devices[0].apps[0]));
+        new.devices[0].flow = Flow::Render;
+        new.devices[0].apps[0].pids = vec![2];
+        assert!(!moved_session(&old, &new, &new.devices[0].apps[0]));
     }
 
     #[test]

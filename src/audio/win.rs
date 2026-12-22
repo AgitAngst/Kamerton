@@ -743,6 +743,20 @@ impl Engine {
         self.policy.set_default(id, roles).map_err(win)
     }
 
+    /// Второе окно могло изменить назначение без создания новой сессии.
+    pub fn refresh_routes(&mut self) {
+        for (&(pid, flow), route) in &mut self.routes {
+            *route = self.policy.route(pid, flow);
+        }
+        for h in &mut self.devices {
+            for s in &mut h.sessions {
+                if let Some(route) = self.routes.get(&(s.raw.pid, h.info.flow)) {
+                    s.raw.pinned.clone_from(route);
+                }
+            }
+        }
+    }
+
     /// Закрепить программу за устройством (`None` — «как в системе»), всем её процессам.
     pub fn move_app(&mut self, key: &model::AppKey, to: Option<&str>) -> Result<(), AudioError> {
         let flow = self.device(&key.device)?.info.flow;
@@ -752,25 +766,30 @@ impl Engine {
                 return Err(AudioError::NotFound);
             }
         }
-        let mut pids: Vec<u32> = self.app_sessions(key)?.iter().map(|s| s.raw.pid).collect();
+        self.app_sessions(key)?;
+        let mut pids: Vec<u32> = self
+            .devices
+            .iter()
+            .filter(|d| d.info.flow == flow)
+            .flat_map(|d| &d.sessions)
+            .filter(|s| !s.raw.system && s.raw.pid != 0 && model::exe_key(&s.raw) == key.exe)
+            .map(|s| s.raw.pid)
+            .collect();
+        if pids.is_empty() {
+            return Err(AudioError::NotFound);
+        }
         pids.sort_unstable();
         pids.dedup();
-        for pid in &pids {
-            self.policy.set_route(*pid, flow, to).map_err(win)?;
-        }
-        // Закрепление поменяли мы — перечитать у Windows, а не верить себе.
-        let mut confirmed = true;
-        for pid in &pids {
-            let now = self.policy.route(*pid, flow);
-            confirmed &= now.as_deref() == to;
-            self.routes.insert((*pid, flow), now.clone());
-            for h in self.devices.iter_mut().filter(|h| h.info.flow == flow) {
-                for s in h.sessions.iter_mut().filter(|s| s.raw.pid == *pid) {
-                    s.raw.pinned = now.clone();
-                }
+        let mut result = Ok(());
+        for pid in pids {
+            if let Err(err) = self.policy.set_route(pid, flow, to) {
+                result = Err(win(err));
+            } else if !self.policy.confirmed_route(pid, flow, to) && result.is_ok() {
+                result = Err(AudioError::Windows("route readback mismatch".into()));
             }
         }
-        if confirmed { Ok(()) } else { Err(AudioError::Windows("route readback mismatch".into())) }
+        self.refresh_routes();
+        result
     }
 
     pub fn set_muted(&self, target: &Target, muted: bool) -> Result<(), AudioError> {
@@ -809,6 +828,53 @@ impl Engine {
 #[cfg(test)]
 mod reset_tests {
     use super::needs_reset;
+
+    #[test]
+    #[ignore = "requires two endpoints; assigns only the isolated test process"]
+    fn move_own_session_between_endpoints() {
+        use super::*;
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut engine = Engine::new(tx).unwrap();
+        let (from, to) = [Flow::Render, Flow::Capture]
+            .into_iter()
+            .find_map(|flow| {
+                let mut ids =
+                    engine.devices.iter().enumerate().filter(|(_, d)| d.info.flow == flow && d.manager.is_some());
+                Some((ids.next()?.0, ids.next()?.1.info.id.clone()))
+            })
+            .expect("two endpoints of one flow");
+        let h = &engine.devices[from];
+        let flow = h.info.flow;
+        let pid = std::process::id();
+        assert!(engine.policy.confirmed_route(pid, flow, None));
+        // Only request a control for this process. No audio stream is started.
+        let ctrl = unsafe { h.manager.as_ref().unwrap().GetAudioSessionControl(None, 0) }.unwrap();
+        engine.take_session(from, ctrl);
+        let key = engine.devices[from]
+            .sessions
+            .iter()
+            .find(|s| s.raw.pid == pid)
+            .map(|s| model::AppKey { device: engine.devices[from].info.id.clone(), exe: model::exe_key(&s.raw) })
+            .expect("own session");
+        assert!(
+            engine
+                .devices
+                .iter()
+                .flat_map(|d| &d.sessions)
+                .filter(|s| model::exe_key(&s.raw) == key.exe)
+                .all(|s| s.raw.pid == pid)
+        );
+        let result = engine.move_app(&key, Some(&to));
+        let pinned = engine.policy.confirmed_route(pid, flow, Some(&to));
+        engine.policy.set_route(pid, flow, None).unwrap();
+        assert!(engine.policy.confirmed_route(pid, flow, None));
+        result.unwrap();
+        assert!(pinned);
+        drop(engine);
+        unsafe { CoUninitialize() };
+    }
 
     #[test]
     fn reset_codes() {

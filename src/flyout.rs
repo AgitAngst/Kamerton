@@ -311,6 +311,28 @@ struct DragApp {
     key: AppKey,
     name: String,
     flow: Flow,
+    unavailable: Option<T>,
+}
+
+/// Назначение Windows и фактическая сессия могут различаться до следующего воспроизведения.
+fn assigned_device<'a>(a: &AudioApp, devices: &'a [Device], flow: Flow) -> Option<&'a Device> {
+    let id = a.pinned.as_ref()?;
+    devices.iter().find(|d| d.flow == flow && d.id == *id)
+}
+
+fn move_demo(snapshot: &mut Snapshot, key: &AppKey, to: Option<&str>) -> bool {
+    let Some(from) = snapshot.devices.iter().position(|d| d.id == key.device) else { return false };
+    let flow = snapshot.devices[from].flow;
+    let Some(dest) = snapshot.devices.iter().position(|d| d.flow == flow && to.map_or(d.is_default, |id| d.id == id))
+    else {
+        return false;
+    };
+    let Some(index) = snapshot.devices[from].apps.iter().position(|a| !a.system && a.key == *key) else { return false };
+    let mut app = snapshot.devices[from].apps.remove(index);
+    app.key.device.clone_from(&snapshot.devices[dest].id);
+    app.pinned = to.map(str::to_owned);
+    snapshot.devices[dest].apps.push(app);
+    true
 }
 
 struct Spot {
@@ -463,11 +485,7 @@ impl Shared {
 
     /// Отдельный микшер тоже может скрывать источники.
     pub fn reload_visibility(&self) {
-        let mut st = self.settings.lock().unwrap();
-        let disk = Settings::load();
-        st.hidden_apps = disk.hidden_apps;
-        st.hidden_devices = disk.hidden_devices;
-        st.mixer_rect = disk.mixer_rect;
+        self.settings.lock().unwrap().reload_mixer();
     }
 
     pub fn request_repaint(&self) {
@@ -676,6 +694,7 @@ enum MenuKind {
 
 #[derive(Clone)]
 struct MenuData {
+    hotkeys: bool,
     /// Ключ устройства или программы (exe|устройство).
     key: String,
     is_default: bool,
@@ -802,6 +821,8 @@ pub struct FlyoutView {
     /// Измеренный размер содержимого окна микшера прошлого кадра (логические px).
     mixer_measure: Rc<RefCell<[f32; 2]>>,
     drag: Option<DragState>,
+    route_details: Option<AppKey>,
+    demo: Option<Snapshot>,
     /// Раскрытие строки программы (подпись «→ устройство»): прогресс 0..1 по ключу.
     expand_progress: HashMap<String, f32>,
     route_notice: Option<(Instant, String)>,
@@ -831,7 +852,16 @@ fn drag_target_at(
 
 struct DragState {
     app: DragApp,
+    origin: Point<Pixels>,
     pos: Point<Pixels>,
+    moved: bool,
+}
+
+impl DragState {
+    fn update(&mut self, pos: Point<Pixels>) {
+        self.pos = pos;
+        self.moved |= f32::from(self.origin.x - pos.x).hypot(f32::from(self.origin.y - pos.y)) >= 4.0;
+    }
 }
 
 impl FlyoutView {
@@ -901,6 +931,8 @@ impl FlyoutView {
             tray_glyphs: HashMap::new(),
             mixer_measure: Rc::new(RefCell::new([0.0, 0.0])),
             drag: None,
+            route_details: None,
+            demo: demo_snapshot(),
             expand_progress: HashMap::new(),
             route_notice: None,
             body_scroll: ScrollHandle::new(),
@@ -1108,6 +1140,7 @@ impl FlyoutView {
         self.open_menu = None;
         self.open_dropdown = None;
         self.drag = None;
+        self.route_details = None;
         self.route_notice = None;
         self.reveal = false;
         self.root_focus_done = false;
@@ -1116,10 +1149,13 @@ impl FlyoutView {
     }
 
     fn save_mixer_rect(&mut self) {
+        if std::env::var_os("KAMERTON_SNAP").is_some() {
+            return;
+        }
         if let Some(r) = sys::window_rect(self.hwnd) {
             let mut st = Settings::load();
             st.mixer_rect = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
-            st.save();
+            st.save_mixer();
         }
     }
 
@@ -1155,6 +1191,7 @@ impl FlyoutView {
         let opening = self.shared.pending.lock().unwrap().take();
         if let Some((anchor, by_click)) = opening {
             self.shared.reload_visibility();
+            self.control.refresh_routes();
             self.end_osd();
             self.spot = Some(Spot::at(anchor));
             self.by_click = by_click;
@@ -1231,6 +1268,7 @@ impl FlyoutView {
     /// Отдельный процесс подхватывает изменения из трея при возврате фокуса.
     fn follow_mixer_settings(&mut self, focused: bool) {
         if focused && !self.had_focus {
+            self.control.refresh_routes();
             let settings = Settings::load();
             let color = settings.tray_color;
             *self.shared.settings.lock().unwrap() = settings;
@@ -1359,7 +1397,7 @@ fn media_hook_loop(stop: Arc<AtomicBool>, cell: Arc<Mutex<Option<Combo>>>, gate:
     use windows::Win32::Foundation::HINSTANCE;
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, PM_REMOVE, PeekMessageW, SetWindowsHookExW, TranslateMessage,
-        UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN,
+        UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
     };
 
     // Канал в колбэк хука — статикой процесса (хук один, на время записи).
@@ -1372,7 +1410,7 @@ fn media_hook_loop(stop: Arc<AtomicBool>, cell: Arc<Mutex<Option<Combo>>>, gate:
         lparam: windows::Win32::Foundation::LPARAM,
     ) -> windows::Win32::Foundation::LRESULT {
         unsafe {
-            if code == 0 && wparam.0 == WM_KEYDOWN as usize {
+            if code == 0 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
                 let info = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::KBDLLHOOKSTRUCT);
                 if let Some(media) = crate::hotkeys::Media::from_vk(info.vkCode) {
                     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -1548,6 +1586,7 @@ fn app_choices(snapshot: &Snapshot, s: &Settings) -> Vec<(String, String)> {
         .chain(s.limit_apps.keys())
         .chain(&s.duck_apps)
         .chain(s.app_routes.keys())
+        .chain(s.input_routes.keys())
         .chain(s.memory.keys())
     {
         if !exe.is_empty()
@@ -1672,6 +1711,15 @@ impl FlyoutView {
         }
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
+        if self.route_details.is_some() {
+            if matches!(key, "escape" | "enter" | "space") {
+                self.route_details = None;
+                self.focus_for("root", cx).focus(window, cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         // Esc во время перетаскивания отменяет перенос, а не закрывает окно (C-04).
         if self.drag.is_some() && key.eq_ignore_ascii_case("escape") {
             self.drag = None;
@@ -1794,7 +1842,7 @@ impl FlyoutView {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(drag) = &mut self.drag {
-            drag.pos = event.position;
+            drag.update(event.position);
             // GPUI захватывает мышь до WM_LBUTTONUP. Служебное движение без
             // флага кнопки во время захвата не должно прерывать перенос.
             if event.pressed_button != Some(MouseButton::Left) && !sys::has_mouse_capture(self.hwnd) {
@@ -1809,33 +1857,57 @@ impl FlyoutView {
         }
     }
 
-    fn cancel_outside(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.drag.take().is_some() {
-            cx.notify();
-        }
-    }
-
     /// Завершить перетаскивание в точке `pos`: перенос на устройство под курсором, если оно подходит.
     fn finish_drag_at(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(drag) = self.drag.take() else { return };
+        let Some(mut drag) = self.drag.take() else { return };
+        drag.update(pos);
         let target = drag_target_at(&self.target_bounds.borrow(), drag.app.flow, &drag.app.key.device, pos);
-        if let Some(to) = target {
-            if std::env::var_os("KAMERTON_DEMO_MIXER").is_some() {
-                if std::env::var_os("KAMERTON_TRACE").is_some() {
-                    eprintln!("trace: demo drop {} -> {to}", drag.app.key.exe);
-                }
-            } else {
-                self.move_app(drag.app.key, Some(to));
-            }
+        if !drag.moved {
+            self.route_details = Some(drag.app.key);
+        } else if let Some(reason) = drag.app.unavailable {
+            self.route_notice = Some((Instant::now(), reason.get().into()));
+        } else if let Some(to) =
+            target.filter(|id| self.all.devices.iter().any(|d| d.flow == drag.app.flow && d.id == *id))
+        {
+            self.move_app(drag.app.key, Some(to));
         }
         cx.notify();
     }
 
-    fn capture_drop(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if event.button == MouseButton::Left && self.drag.is_some() {
-            cx.stop_propagation();
-            self.finish_drag_at(event.position, cx);
-        }
+    /// Слушаем захват окна до обработки движения и отпускания ползунками и меню.
+    fn drag_events(cx: &Context<Self>) -> AnyElement {
+        let view = cx.entity().downgrade();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let moving = view.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase.capture() {
+                        let _ = moving.update(cx, |this, cx| this.on_mouse_move(event, window, cx));
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase.capture() && event.button == MouseButton::Left {
+                        let _ = view.update(cx, |this, cx| {
+                            if this.drag.is_some() {
+                                cx.stop_propagation();
+                                let size = window.viewport_size();
+                                let p = event.position;
+                                if p.x >= px(0.) && p.y >= px(0.) && p.x < size.width && p.y < size.height {
+                                    this.finish_drag_at(p, cx);
+                                } else {
+                                    this.drag = None;
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
@@ -1846,7 +1918,14 @@ impl FlyoutView {
     }
 
     fn move_app(&mut self, key: AppKey, to: Option<String>) {
+        if let Some(demo) = &mut self.demo {
+            if move_demo(demo, &key, to.as_deref()) && std::env::var_os("KAMERTON_TRACE").is_some() {
+                eprintln!("trace: demo drop {} -> {}", key.exe, to.as_deref().unwrap_or("default"));
+            }
+            return;
+        }
         let exe = key.exe.clone();
+        let Some(flow) = self.all.devices.iter().find(|d| d.id == key.device).map(|d| d.flow) else { return };
         if let Err(err) = self.control.move_app(key, to.clone()) {
             eprintln!("route: {err}");
             self.route_notice = Some((Instant::now(), T::RouteFailed.get().into()));
@@ -1861,15 +1940,21 @@ impl FlyoutView {
         self.route_notice = Some((Instant::now(), format!("{}: {name}", T::RouteSaved.get())));
         if !exe.starts_with("pid:") {
             let mut st = self.shared.settings.lock().unwrap();
+            if self.mixer {
+                *st = Settings::load();
+            } else {
+                st.reload_mixer();
+            }
+            let routes = if flow == Flow::Capture { &mut st.input_routes } else { &mut st.app_routes };
             match to {
                 Some(dev) => {
-                    st.app_routes.insert(exe, dev);
+                    routes.insert(exe, dev);
                 }
                 None => {
-                    st.app_routes.remove(&exe);
+                    routes.remove(&exe);
                 }
             }
-            st.save();
+            st.save_mixer();
         }
     }
 
@@ -2005,11 +2090,15 @@ impl FlyoutView {
     /// Цель перетаскивания: границы блока устройства.
     fn capture_target(&self, id: String, flow: Flow) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
         let store = Rc::clone(&self.target_bounds);
-        move |bounds, _w, _cx| {
+        move |bounds, window, _cx| {
             if let Some(b) = bounds.first() {
+                let clipped = b.intersect(&window.content_mask().bounds);
+                if clipped.size.width <= px(0.) || clipped.size.height <= px(0.) {
+                    return;
+                }
                 let mut v = store.borrow_mut();
-                if !v.iter().any(|(i, f, bb)| *i == id && *f == flow && *bb == *b) {
-                    v.push((id.clone(), flow, *b));
+                if !v.iter().any(|(i, f, bb)| *i == id && *f == flow && *bb == clipped) {
+                    v.push((id.clone(), flow, clipped));
                 }
             }
         }
@@ -2250,7 +2339,7 @@ impl FlyoutView {
         let mut name_div = div().font(font_ui(14.0)).text_size(px(14.0)).text_color(name_color).child(
             div()
                 .id(ElementId::Name(SharedString::from(format!("appname-{key}"))))
-                .tooltip(tip(name.clone()))
+                .when(self.route_details.is_none() && self.drag.is_none(), |el| el.tooltip(tip(name.clone())))
                 .truncate()
                 .child(name.clone()),
         );
@@ -2267,7 +2356,7 @@ impl FlyoutView {
                 .min_w(px(0.0))
                 .font(font_ui(11.5))
                 .text_size(px(11.5))
-                .tooltip(tip(sub_text.clone()))
+                .when(self.route_details.is_none() && self.drag.is_none(), |el| el.tooltip(tip(sub_text.clone())))
                 .child(div().truncate().child(
                     dest.map_or_else(|| sub_text.clone(), |d| format!("→ {}", route_label(d, &snapshot.devices, flow))),
                 ));
@@ -2297,7 +2386,6 @@ impl FlyoutView {
         }
 
         // Ручка перетаскивания: значок + имя (только левой кнопкой). Ползунок — рядом, не внутри.
-        let can_drag = snapshot.can_route && !a.system;
         let mut handle = div()
             .absolute()
             .top(px(0.0))
@@ -2310,25 +2398,34 @@ impl FlyoutView {
             .gap(px(10.0))
             .child(div().mt(px(13.0)).child(icon_el))
             .child(name_col);
-        if can_drag {
-            let drag_app = DragApp { key: a.key.clone(), name: name.clone(), flow };
-            let available = snapshot.devices.iter().any(|d| d.flow == flow && d.id != a.key.device);
-            handle = handle.when(available, |el| el.cursor(CursorStyle::OpenHand)).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
-                    cx.stop_propagation();
-                    if available {
-                        if std::env::var_os("KAMERTON_TRACE").is_some() {
-                            eprintln!("trace: drag begin at {:?}", event.position);
-                        }
-                        this.route_notice = None;
-                        this.drag = Some(DragState { app: drag_app.clone(), pos: event.position });
-                    } else {
-                        this.route_notice = Some((Instant::now(), T::RouteMissing.get().into()));
+        if !a.system {
+            let unavailable = if !snapshot.can_route {
+                Some(T::RouteUnavailable)
+            } else if !snapshot.devices.iter().any(|d| d.flow == flow && d.id != a.key.device) {
+                Some(T::RouteMissing)
+            } else {
+                None
+            };
+            let drag_app = DragApp { key: a.key.clone(), name: name.clone(), flow, unavailable };
+            let track = slider_key.clone();
+            handle = handle
+                .cursor(if unavailable.is_none() { CursorStyle::OpenHand } else { CursorStyle::PointingHand })
+                .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
+                    if event.button != MouseButton::Left
+                        || !this.row_click_ok(std::slice::from_ref(&track), event.position)
+                    {
+                        return;
                     }
+                    cx.stop_propagation();
+                    this.route_notice = None;
+                    this.drag = Some(DragState {
+                        app: drag_app.clone(),
+                        origin: event.position,
+                        pos: event.position,
+                        moved: false,
+                    });
                     cx.notify();
-                }),
-            );
+                }));
         }
         let mut row = div()
             .id(ElementId::Name(SharedString::from(format!("approw-{key}"))))
@@ -2513,8 +2610,9 @@ impl FlyoutView {
         }
         for (d, a) in apps {
             let peak = peaks.get(&Target::App(a.key.clone())).copied().unwrap_or(0.0);
-            let dest = (!d.is_default).then_some(d.name.as_str());
-            app_list = app_list.child(self.app_row(palette, a, d.flow, snapshot, peak, dest, d.muted, log, cx));
+            let dest = (!a.system).then(|| assigned_device(a, &self.all.devices, d.flow).unwrap_or(d).name.clone());
+            app_list =
+                app_list.child(self.app_row(palette, a, d.flow, snapshot, peak, dest.as_deref(), d.muted, log, cx));
         }
         col.child(app_list).into_any_element()
     }
@@ -2659,6 +2757,9 @@ enum SegmentGlyph {
 
 impl FlyoutView {
     fn focus_next(&mut self, _: &anvil_gpui::FocusNext, window: &mut Window, cx: &mut Context<Self>) {
+        if self.route_details.is_some() {
+            return;
+        }
         if self.open_dropdown.is_some() {
             self.step_dropdown(true, window, cx);
             return;
@@ -2668,6 +2769,9 @@ impl FlyoutView {
     }
 
     fn focus_prev(&mut self, _: &anvil_gpui::FocusPrev, window: &mut Window, cx: &mut Context<Self>) {
+        if self.route_details.is_some() {
+            return;
+        }
         if self.open_dropdown.is_some() {
             self.step_dropdown(false, window, cx);
             return;
@@ -2681,6 +2785,7 @@ impl FlyoutView {
     fn open_device_menu(&mut self, dev_id: &str, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(d) = self.all.devices.iter().find(|d| d.id == dev_id) else { return };
         let data = MenuData {
+            hotkeys: false,
             key: dev_id.to_string(),
             is_default: d.is_default,
             is_comm: d.is_comm,
@@ -2702,6 +2807,7 @@ impl FlyoutView {
             return;
         }
         let data = MenuData {
+            hotkeys: !self.mixer && !a.key.exe.starts_with("pid:"),
             key: format!("{}␟{}", a.key.exe, a.key.device),
             is_default: false,
             is_comm: false,
@@ -2812,8 +2918,7 @@ impl FlyoutView {
                     return self.activate_app_mute(k, data.muted, window, cx);
                 }
                 idx += 1;
-                let has_hotkeys = key.as_ref().is_some_and(|k| !k.exe.starts_with("pid:"));
-                if has_hotkeys {
+                if data.hotkeys {
                     if idx == index
                         && let Some(k) = &key
                     {
@@ -3300,7 +3405,6 @@ impl FlyoutView {
         st.save();
         let rules = !matches!(target, PercentTarget::NewAppVolume);
         drop(st);
-        *self.shared.settings.lock().unwrap() = st_clone(&self.shared);
         if rules {
             crate::tray::refresh();
         }
@@ -3522,7 +3626,10 @@ impl FlyoutView {
         }
         for a in apps {
             let peak = peaks.get(&Target::App(a.key.clone())).copied().unwrap_or(0.0);
-            card = card.child(self.app_row(palette, a, d.flow, snapshot, peak, None, d.muted, log, cx));
+            let dest = assigned_device(a, &self.all.devices, d.flow)
+                .filter(|target| target.id != d.id)
+                .map(|d| d.name.clone());
+            card = card.child(self.app_row(palette, a, d.flow, snapshot, peak, dest.as_deref(), d.muted, log, cx));
         }
         div().on_children_prepainted(self.capture_target(d.id.clone(), d.flow)).child(card).into_any_element()
     }
@@ -3536,14 +3643,14 @@ impl FlyoutView {
         self.follow_mixer_settings(window.is_window_active());
         let log = self.shared.settings.lock().unwrap().log_scale;
         let Ok(all) = self.control.snapshot() else { return div().size_full().bg(palette.bg).into_any_element() };
-        let all = demo_snapshot().unwrap_or(all);
+        let all = self.demo.clone().unwrap_or(all);
         let snapshot = self.shared.visible(&all);
         self.all = all;
         let peaks: HashMap<Target, f32> = self.control.peaks().into_iter().collect();
         let snapping = std::env::var_os("KAMERTON_SNAP").is_some();
 
         // Подгонка окна под колонки — по измеренному размеру прошлого кадра.
-        // Размер ставит GPUI; Win32 только сдвигает окно, если оно вылезло за рабочую область.
+        // Учитываем рамку и рабочую область, сохраняя режим «поверх всех».
         if !snapping {
             let m = *self.mixer_measure.borrow();
             if m[0] > 0.0 {
@@ -3553,17 +3660,8 @@ impl FlyoutView {
                 let want = [(w * scale).ceil() as i32, (h * scale).ceil() as i32];
                 if self.fitted.get() != Some(want) {
                     self.fitted.set(Some(want));
-                    window.resize(anvil_gpui::gpui::size(px(w), px(h)));
-                    if let Some(r) = sys::window_rect(self.hwnd) {
-                        let (_, work, _) = sys::monitor_at((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-                        let ow = r.right - r.left;
-                        let oh = r.bottom - r.top;
-                        let nx = r.left.clamp(work.left, (work.right - ow).max(work.left));
-                        let ny = r.top.clamp(work.top, (work.bottom - oh).max(work.top));
-                        if nx != r.left || ny != r.top {
-                            sys::move_to(self.hwnd, nx, ny, ow, oh);
-                        }
-                    }
+                    let hwnd = self.hwnd;
+                    window.on_next_frame(move |_, _| sys::fit_client(hwnd, want, true));
                 }
             }
         }
@@ -3587,9 +3685,7 @@ impl FlyoutView {
             .flex()
             .flex_col()
             .on_key_down(cx.listener(Self::on_key))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .capture_any_mouse_up(cx.listener(Self::capture_drop))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::cancel_outside))
+            .child(Self::drag_events(cx))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_action(cx.listener(Self::focus_next))
             .on_action(cx.listener(Self::focus_prev))
@@ -3604,6 +3700,7 @@ impl FlyoutView {
                     .child(inner),
             )
             .child(self.drag_overlay(palette, window))
+            .child(self.route_overlay(palette, window, cx))
             .child(self.menu_overlay(palette, window, cx));
         self.frames += 1;
         if snapping && self.frames >= 10 {
@@ -3660,10 +3757,6 @@ impl FlyoutView {
     }
 }
 
-fn st_clone(shared: &Shared) -> Settings {
-    shared.settings.lock().unwrap().clone()
-}
-
 enum MenuAction {
     Move(Option<String>),
 }
@@ -3687,7 +3780,7 @@ fn menu_len(kind: &MenuKind, data: &MenuData) -> usize {
             }
             n += 1; // черта
             n += 1; // без звука
-            if data.app_key.as_ref().is_some_and(|k| !k.exe.starts_with("pid:")) {
+            if data.hotkeys {
                 n += 1;
             }
             n += 1; // скрыть
@@ -3724,7 +3817,7 @@ fn menu_entries(palette: Palette, kind: &MenuKind, data: &MenuData) -> Vec<MenuE
                 MenuItem::new(if data.muted { T::Unmute.get().to_string() } else { T::Mute.get().to_string() })
                     .shortcut("M"),
             ));
-            if data.app_key.as_ref().is_some_and(|k| !k.exe.starts_with("pid:")) {
+            if data.hotkeys {
                 v.push(MenuEntry::item(MenuItem::new(T::HotkeysMenu.get().to_string()).icon(Icon::Gear)));
             }
             v.push(MenuEntry::item(MenuItem::new(T::Hide.get().to_string())));
@@ -3744,12 +3837,86 @@ impl FlowDevices for Device {
 }
 
 impl FlyoutView {
+    fn route_overlay(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(key) = &self.route_details else { return div().into_any_element() };
+        let Some((device, app)) = self
+            .all
+            .devices
+            .iter()
+            .find(|d| d.id == key.device)
+            .and_then(|d| d.apps.iter().find(|a| a.key == *key).map(|a| (d, a)))
+        else {
+            self.route_details = None;
+            return div().into_any_element();
+        };
+        let assigned = assigned_device(app, &self.all.devices, device.flow)
+            .map(|d| d.name.as_str())
+            .unwrap_or_else(|| if app.pinned.is_some() { T::NotConnected.get() } else { T::AsSystem.get() });
+        let mut panel = div()
+            .id("route-details")
+            .occlude()
+            .w(px(316.0))
+            .max_w_full()
+            .max_h((window.viewport_size().height - px(24.)).max(px(60.)))
+            .overflow_y_scroll()
+            .p(px(12.))
+            .rounded(px(sizes::RADIUS_CARD))
+            .bg(palette.popup)
+            .border_1()
+            .border_color(palette.border_strong)
+            .shadow_lg()
+            .font(font_ui(13.))
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .text_color(palette.text)
+            .child(div().font(font_semibold(14.)).child(app_name(app)));
+        for (label, name) in [(T::RouteSession, device.name.as_str()), (T::RouteSaved, assigned)] {
+            panel = panel
+                .child(div().mt(px(8.)).text_color(palette.weak).child(label.get().to_owned()))
+                .child(div().child(name.to_owned()));
+        }
+        if app.name.is_empty()
+            && let Some(pid) = app.pids.first()
+        {
+            panel = panel.child(div().text_color(palette.weak).child(format!("PID {pid}")));
+        }
+        let focus = self.focus_for("close-route", cx);
+        if !focus.is_focused(window) {
+            focus.focus(window, cx);
+        }
+        let close = Button::ghost_at(palette, "close-route".into(), T::CloseDetails.get().to_owned())
+            .focus(focus)
+            .on_click(cx, |this, window, cx| {
+                this.route_details = None;
+                this.focus_for("root", cx).focus(window, cx);
+                cx.notify();
+            });
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                panel
+                    .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        this.route_details = None;
+                        this.focus_for("root", cx).focus(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(div().mt(px(8.)).flex().justify_end().child(close)),
+            )
+            .into_any_element()
+    }
+
     fn drag_overlay(&self, palette: Palette, window: &Window) -> AnyElement {
         // Новые границы появятся только в prepaint. До этого подсветке нужны
         // те же координаты последнего кадра, по которым обрабатывается отпускание.
         let mut targets = self.target_bounds.borrow_mut();
         let bounds = targets.drain(..);
-        let Some(drag) = &self.drag else {
+        let Some(drag) = self.drag.as_ref().filter(|drag| drag.moved) else {
             if let Some((start, text)) = &self.route_notice
                 && start.elapsed() < Duration::from_secs(3)
             {
@@ -3795,7 +3962,7 @@ impl FlyoutView {
             }
             out = out.child(cell);
         }
-        let name = drag.app.name.clone();
+        let name = drag.app.unavailable.map_or_else(|| drag.app.name.clone(), |reason| reason.get().into());
         let size = window.viewport_size();
         let left = (pos.x + px(14.0)).min(size.width - px(164.0)).max(px(4.0));
         let top = (pos.y + px(6.0)).min(size.height - px(38.0)).max(px(4.0));
@@ -4408,9 +4575,11 @@ impl FlyoutView {
         let mut st = self.shared.settings.lock().unwrap();
         if self.mixer {
             *st = Settings::load();
+        } else {
+            st.reload_mixer();
         }
         source.set_hidden(&mut st, hide);
-        st.save();
+        st.save_mixer();
         drop(st);
         self.shared.request_repaint();
     }
@@ -6304,7 +6473,7 @@ impl Render for FlyoutView {
         let Ok(all) = self.control.snapshot() else {
             return div().size_full().bg(palette.card).into_any_element();
         };
-        let all = demo_snapshot().unwrap_or(all);
+        let all = self.demo.clone().unwrap_or(all);
         let snapshot = self.shared.visible(&all);
         self.all = all;
         let peaks: HashMap<Target, f32> = self.control.peaks().into_iter().collect();
@@ -6376,9 +6545,7 @@ impl Render for FlyoutView {
             .rounded(px(sizes::RADIUS_WINDOW))
             .overflow_hidden()
             .on_key_down(cx.listener(Self::on_key))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .capture_any_mouse_up(cx.listener(Self::capture_drop))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::cancel_outside))
+            .child(Self::drag_events(cx))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_action(cx.listener(Self::focus_next))
             .on_action(cx.listener(Self::focus_prev));
@@ -6468,6 +6635,7 @@ impl Render for FlyoutView {
         }
         root = root
             .child(self.drag_overlay(palette, window))
+            .child(self.route_overlay(palette, window, cx))
             .child(self.dropdown_overlay(palette, window, cx))
             .child(self.menu_overlay(palette, window, cx));
 
@@ -6531,6 +6699,54 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn route_click_tolerates_jitter_and_drag_stays_started() {
+        let origin = point(px(30.), px(50.));
+        let app = DragApp {
+            key: AppKey { device: "a".into(), exe: "player.exe".into() },
+            name: "Player".into(),
+            flow: Flow::Render,
+            unavailable: None,
+        };
+        let mut drag = DragState { app, origin, pos: origin, moved: false };
+        drag.update(point(px(31.), px(52.)));
+        assert!(!drag.moved);
+        drag.update(point(px(34.), px(50.)));
+        drag.update(origin);
+        assert!(drag.moved);
+    }
+
+    #[test]
+    fn route_details_distinguish_active_session_from_assignment() {
+        let mut current = dev("speakers", true, 1);
+        current.apps[0].pinned = Some("phones".into());
+        let devices = [current, dev("phones", false, 0)];
+        let app = &devices[0].apps[0];
+        assert_eq!(assigned_device(app, &devices, Flow::Render).unwrap().name, "phones");
+        assert_eq!(app.key.device, "speakers");
+        assert!(assigned_device(app, &devices, Flow::Capture).is_none());
+        assert!(assigned_device(app, &devices[..1], Flow::Render).is_none());
+    }
+
+    #[test]
+    fn demo_drop_moves_the_session_and_can_be_reversed() {
+        let mut mic = dev("mic", true, 0);
+        mic.flow = Flow::Capture;
+        let mut s = Snapshot { can_route: true, devices: vec![dev("a", true, 1), dev("b", false, 0), mic] };
+        let original = s.clone();
+        let key = s.devices[0].apps[0].key.clone();
+        assert!(!move_demo(&mut s, &key, Some("mic")));
+        assert!(!move_demo(&mut s, &key, Some("missing")));
+        assert_eq!(s, original);
+        assert!(move_demo(&mut s, &key, Some("b")));
+        assert!(s.devices[0].apps.is_empty());
+        let moved = s.devices[1].apps[0].clone();
+        assert_eq!(moved.key.device, "b");
+        assert_eq!(moved.pinned.as_deref(), Some("b"));
+        assert!(move_demo(&mut s, &moved.key, None));
+        assert_eq!(s, original);
     }
 
     #[test]

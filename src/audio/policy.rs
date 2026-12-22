@@ -173,20 +173,32 @@ impl Policy {
 
     /// Устройство, за которым закреплён процесс (`None` — не закреплён или не узнать).
     pub fn route(&self, pid: u32, flow: Flow) -> Option<String> {
-        let factory = self.factory.as_ref()?;
+        self.read_role(pid, flow, eMultimedia).ok().flatten()
+    }
+
+    pub fn confirmed_route(&self, pid: u32, flow: Flow, expected: Option<&str>) -> bool {
+        [eMultimedia, eConsole]
+            .into_iter()
+            .all(|role| self.read_role(pid, flow, role).is_ok_and(|actual| actual.as_deref() == expected))
+    }
+
+    fn read_role(&self, pid: u32, flow: Flow, role: ERole) -> windows::core::Result<Option<String>> {
+        let factory =
+            self.factory.as_ref().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))?;
         let mut raw: *mut c_void = std::ptr::null_mut();
         let hr = unsafe {
             match factory {
-                Factory::New(f) => f.GetPersistedDefaultAudioEndpoint(pid, data_flow(flow), eMultimedia, &mut raw),
-                Factory::Old(f) => f.GetPersistedDefaultAudioEndpoint(pid, data_flow(flow), eMultimedia, &mut raw),
+                Factory::New(f) => f.GetPersistedDefaultAudioEndpoint(pid, data_flow(flow), role, &mut raw),
+                Factory::Old(f) => f.GetPersistedDefaultAudioEndpoint(pid, data_flow(flow), role, &mut raw),
             }
         };
-        if hr.is_err() || raw.is_null() {
-            return None;
+        hr.ok()?;
+        if raw.is_null() {
+            return Ok(None);
         }
         // Владение строкой переходит к HSTRING — он её и освободит.
         let hs: HSTRING = unsafe { std::mem::transmute(raw) };
-        unpack_id(&hs.to_string_lossy())
+        Ok(unpack_id(&hs.to_string_lossy()))
     }
 }
 
@@ -208,11 +220,13 @@ mod tests {
             };
             assert!(policy.route(pid, flow).is_none());
             let result = policy.set_route(pid, flow, Some(&device.id));
-            let assigned = policy.route(pid, flow);
+            let assigned = policy.confirmed_route(pid, flow, Some(&device.id));
             policy.set_route(pid, flow, None).unwrap();
-            assert!(policy.route(pid, flow).is_none());
+            for role in [eMultimedia, eConsole] {
+                assert_eq!(policy.read_role(pid, flow, role).unwrap(), None);
+            }
             result.unwrap();
-            assert_eq!(assigned.as_ref(), Some(&device.id));
+            assert!(assigned);
         }
         drop(policy);
         unsafe { CoUninitialize() };

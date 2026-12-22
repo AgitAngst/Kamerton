@@ -103,6 +103,7 @@ pub struct Settings {
     /// Windows держит закрепление за процессом, а не за программой, — после перезапуска программы
     /// Kamerton ставит его заново.
     pub app_routes: BTreeMap<String, String>,
+    pub input_routes: BTreeMap<String, String>,
     /// Профили: `profile.<N>.name|output|input|on_connect=…`, `profile.<N>.app=<exe>|<проценты>|<0|1>|<устройство или ->`.
     pub profiles: Vec<Profile>,
     /// Проверять обновления при запуске и раз в сутки: `updates=1`.
@@ -153,6 +154,7 @@ impl Default for Settings {
             skip_version: None,
             memory: Memory::new(),
             app_routes: BTreeMap::new(),
+            input_routes: BTreeMap::new(),
             profiles: Vec::new(),
             other: Vec::new(),
         }
@@ -275,12 +277,13 @@ impl Settings {
                 {
                     s.memory.insert(exe.to_lowercase(), (vol, muted == "1"));
                 }
-            } else if k == "approute" {
+            } else if k == "approute" || k == "inputroute" {
                 if let Some((exe, dev)) = v.split_once('|')
                     && !exe.is_empty()
                     && !dev.is_empty()
                 {
-                    s.app_routes.insert(exe.to_lowercase(), dev.to_string());
+                    let routes = if k == "inputroute" { &mut s.input_routes } else { &mut s.app_routes };
+                    routes.insert(exe.to_lowercase(), dev.to_string());
                 }
             } else if k == "limit_device" {
                 s.limit_device = cap(v);
@@ -502,6 +505,9 @@ impl Settings {
         for (exe, dev) in &self.app_routes {
             out.push_str(&format!("approute={exe}|{dev}\n"));
         }
+        for (exe, dev) in &self.input_routes {
+            out.push_str(&format!("inputroute={exe}|{dev}\n"));
+        }
         for (n, p) in self.profiles.iter().enumerate() {
             out.push_str(&format!("profile.{n}.name={}\n", p.name));
             for (field, v) in [("output", &p.output), ("input", &p.input), ("on_connect", &p.on_connect)] {
@@ -537,7 +543,26 @@ impl Settings {
         s
     }
 
+    /// Поля, которые может менять и второй процесс. Обычное сохранение
+    /// (например, таймер громкости) не должно откатывать их к старой копии.
+    pub fn reload_mixer(&mut self) {
+        if let Some(text) = path().and_then(|p| std::fs::read_to_string(p).ok()).filter(|t| !t.is_empty()) {
+            let disk = Self::parse(&text);
+            self.app_routes = disk.app_routes;
+            self.input_routes = disk.input_routes;
+            self.hidden_apps = disk.hidden_apps;
+            self.hidden_devices = disk.hidden_devices;
+            self.mixer_rect = disk.mixer_rect;
+        }
+    }
+
     pub fn save(&self) {
+        let mut current = self.clone();
+        current.reload_mixer();
+        current.save_mixer();
+    }
+
+    pub fn save_mixer(&self) {
         let Some(p) = path() else { return };
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -612,6 +637,14 @@ devvolkey.louder.=Ctrl+Alt+2
         assert_eq!(s.skip_version.as_deref(), Some("1.2.3"));
         assert_eq!(Settings::parse(&s.format()), s);
         assert!(Settings::parse("").check_updates);
+    }
+
+    #[test]
+    fn independent_input_output_routes() {
+        let mut st = Settings::parse("approute=Player.exe|headphones\ninputroute=player.exe|mic\n");
+        st = Settings::parse(&st.format());
+        assert_eq!(st.input_routes.remove("player.exe").as_deref(), Some("mic"));
+        assert_eq!(st.app_routes["player.exe"], "headphones");
     }
 
     #[test]

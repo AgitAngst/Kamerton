@@ -802,7 +802,6 @@ pub struct FlyoutView {
     /// Измеренный размер содержимого окна микшера прошлого кадра (логические px).
     mixer_measure: Rc<RefCell<[f32; 2]>>,
     drag: Option<DragState>,
-    drag_over: Option<String>,
     /// Раскрытие строки программы (подпись «→ устройство»): прогресс 0..1 по ключу.
     expand_progress: HashMap<String, f32>,
     expand_hover: Option<String>,
@@ -902,7 +901,6 @@ impl FlyoutView {
             tray_glyphs: HashMap::new(),
             mixer_measure: Rc::new(RefCell::new([0.0, 0.0])),
             drag: None,
-            drag_over: None,
             expand_progress: HashMap::new(),
             expand_hover: None,
             body_scroll: ScrollHandle::new(),
@@ -1676,7 +1674,6 @@ impl FlyoutView {
         // Esc во время перетаскивания отменяет перенос, а не закрывает окно (C-04).
         if self.drag.is_some() && key.eq_ignore_ascii_case("escape") {
             self.drag = None;
-            self.drag_over = None;
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1801,7 +1798,6 @@ impl FlyoutView {
                 // Кнопку отпустили вне окна (мыши нет): перенос ОТМЕНЯЕТСЯ, а не завершается
                 // по точке повторного входа в окно (кейс C-04: drop мимо = отмена).
                 self.drag = None;
-                self.drag_over = None;
                 cx.notify();
             } else {
                 cx.notify();
@@ -1814,9 +1810,14 @@ impl FlyoutView {
         let Some(drag) = self.drag.take() else { return };
         let bounds = self.target_bounds.borrow();
         if let Some(to) = drag_target_at(&bounds, drag.app.flow, &drag.app.key.device, pos) {
-            self.move_app(drag.app.key, Some(to));
+            if std::env::var_os("KAMERTON_DEMO_MIXER").is_some() {
+                if std::env::var_os("KAMERTON_TRACE").is_some() {
+                    eprintln!("trace: demo drop {} -> {to}", drag.app.key.exe);
+                }
+            } else {
+                self.move_app(drag.app.key, Some(to));
+            }
         }
-        self.drag_over = None;
         cx.notify();
     }
 
@@ -3523,7 +3524,6 @@ impl FlyoutView {
         let snapshot = self.shared.visible(&all);
         self.all = all;
         let peaks: HashMap<Target, f32> = self.control.peaks().into_iter().collect();
-        self.target_bounds.borrow_mut().clear();
         let snapping = std::env::var_os("KAMERTON_SNAP").is_some();
 
         // Подгонка окна под колонки — по измеренному размеру прошлого кадра.
@@ -3585,7 +3585,7 @@ impl FlyoutView {
                     .track_scroll(&self.mixer_scroll.clone())
                     .child(inner),
             )
-            .child(self.drag_overlay(palette, window, cx))
+            .child(self.drag_overlay(palette, window))
             .child(self.menu_overlay(palette, window, cx));
         self.frames += 1;
         if snapping && self.frames >= 10 {
@@ -3726,21 +3726,22 @@ impl FlowDevices for Device {
 }
 
 impl FlyoutView {
-    fn drag_overlay(&mut self, palette: Palette, _window: &mut Window, _cx: &mut Context<Self>) -> AnyElement {
+    fn drag_overlay(&self, palette: Palette, window: &Window) -> AnyElement {
+        // Новые границы появятся только в prepaint. До этого подсветке нужны
+        // те же координаты последнего кадра, по которым обрабатывается отпускание.
+        let mut targets = self.target_bounds.borrow_mut();
+        let bounds = targets.drain(..);
         let Some(drag) = &self.drag else { return div().into_any_element() };
         let pos = drag.pos;
         let flow = drag.app.flow;
-        let own = drag.app.key.device.clone();
-        let mut over: Option<String> = None;
-        let mut out = div();
-        for (id, f, bounds) in self.target_bounds.borrow().clone() {
-            if f != flow || id == own {
+        let own = &drag.app.key.device;
+        let over = drag_target_at(bounds.as_slice(), flow, own, pos);
+        let mut out = div().absolute().inset_0().overflow_hidden();
+        for (id, f, bounds) in bounds {
+            if f != flow || &id == own {
                 continue;
             }
-            let hit = bounds.contains(&pos);
-            if hit {
-                over = Some(id.clone());
-            }
+            let hit = over.as_ref() == Some(&id);
             let fill = if hit { palette.soft(palette.accent) } else { palette.soft(palette.weak) };
             let mut cell = div()
                 .absolute()
@@ -3755,13 +3756,16 @@ impl FlyoutView {
             }
             out = out.child(cell);
         }
-        self.drag_over = over;
         let name = drag.app.name.clone();
+        let size = window.viewport_size();
+        let left = (pos.x + px(14.0)).min(size.width - px(164.0)).max(px(4.0));
+        let top = (pos.y + px(6.0)).min(size.height - px(38.0)).max(px(4.0));
         out = out.child(
             div()
                 .absolute()
-                .left(pos.x + px(14.0))
-                .top(pos.y + px(6.0))
+                .left(left)
+                .top(top)
+                .max_w(px(160.0))
                 .rounded(px(sizes::RADIUS_CONTROL))
                 .bg(palette.card)
                 .border_1()
@@ -3771,7 +3775,7 @@ impl FlyoutView {
                 .font(font_ui(13.0))
                 .text_size(px(13.0))
                 .text_color(palette.text)
-                .child(name),
+                .child(div().truncate().child(name)),
         );
         out.into_any_element()
     }
@@ -6315,7 +6319,6 @@ impl Render for FlyoutView {
         if self.page != Page::Settings {
             self.about.played = false;
         }
-        self.target_bounds.borrow_mut().clear();
         self.slider_targets.clear();
         self.dragging_sliders.clear();
 
@@ -6427,7 +6430,7 @@ impl Render for FlyoutView {
                 .child(self.footer(palette, cx));
         }
         root = root
-            .child(self.drag_overlay(palette, window, cx))
+            .child(self.drag_overlay(palette, window))
             .child(self.dropdown_overlay(palette, window, cx))
             .child(self.menu_overlay(palette, window, cx));
 

@@ -3,6 +3,13 @@
 All notable changes to Kamerton are documented here.
 Versions before 1.5.0 are on the GitHub Releases page (release notes of each tag).
 
+## 1.7.1 — 2026-12-22
+
+- Restore drag-and-drop feedback in the tray flyout and standalone mixer. Drag an app
+  by its name or icon to highlight compatible devices and outline the current drop target.
+- Keep the app label inside the window near the pointer and truncate long names.
+- In demo mode, report the drop target when tracing is enabled and skip Windows routing.
+
 ## 1.7.0 — 2026-12-22
 
 - Manage playback devices, microphones and apps directly in Settings → Hidden. Hide or

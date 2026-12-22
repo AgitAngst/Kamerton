@@ -195,6 +195,30 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "temporarily pins only the test executable; requires Windows audio"]
+    fn test_process_route_round_trip() {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+        let (_audio, snapshot) = crate::audio::Audio::start(|| {}).unwrap();
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().unwrap();
+        let policy = Policy::new();
+        let pid = std::process::id();
+        for flow in [Flow::Render, Flow::Capture] {
+            let Some(device) = snapshot.devices.iter().filter(|d| d.flow == flow).min_by_key(|d| d.is_default) else {
+                continue;
+            };
+            assert!(policy.route(pid, flow).is_none());
+            let result = policy.set_route(pid, flow, Some(&device.id));
+            let assigned = policy.route(pid, flow);
+            policy.set_route(pid, flow, None).unwrap();
+            assert!(policy.route(pid, flow).is_none());
+            result.unwrap();
+            assert_eq!(assigned.as_ref(), Some(&device.id));
+        }
+        drop(policy);
+        unsafe { CoUninitialize() };
+    }
+
+    #[test]
     fn device_id_round_trip() {
         let id = "{0.0.0.00000000}.{c22a0969-bd97-4e26-bdf0-d8f61b41e0cd}";
         let packed = pack_id(id, Flow::Render);

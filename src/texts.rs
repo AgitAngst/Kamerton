@@ -93,6 +93,9 @@ pub enum T {
     ScaleHelp,
     MixerHelp,
     RouteHelp,
+    RouteMissing,
+    RouteFailed,
+    RouteSaved,
     DuckHelp,
     Osd,
     Autostart,
@@ -199,7 +202,7 @@ pub enum T {
 
 impl T {
     #[cfg(test)]
-    pub const ALL: [T; 157] = [
+    pub const ALL: [T; 160] = [
         T::NoApps,
         T::Mute,
         T::Unmute,
@@ -260,6 +263,9 @@ impl T {
         T::ScaleHelp,
         T::MixerHelp,
         T::RouteHelp,
+        T::RouteMissing,
+        T::RouteFailed,
+        T::RouteSaved,
         T::DuckHelp,
         T::Osd,
         T::Autostart,
@@ -440,6 +446,9 @@ impl T {
                 "Меню программы: правый щелчок или Shift+F10 на ползунке.",
                 "Right-click an app or press Shift+F10 on its slider for the menu.",
             ),
+            T::RouteMissing => ("Нет другого устройства для переноса", "No other device to move to"),
+            T::RouteFailed => ("Windows не подтвердила назначение", "Windows did not confirm the route"),
+            T::RouteSaved => ("Назначено", "Assigned"),
             T::RouteHelp => (
                 "Перетащите программу на устройство для смены выхода.",
                 "Drag an app onto a device to change its output.",

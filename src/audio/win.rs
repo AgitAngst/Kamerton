@@ -752,21 +752,25 @@ impl Engine {
                 return Err(AudioError::NotFound);
             }
         }
-        let pids: Vec<u32> = self.app_sessions(key)?.iter().map(|s| s.raw.pid).collect();
+        let mut pids: Vec<u32> = self.app_sessions(key)?.iter().map(|s| s.raw.pid).collect();
+        pids.sort_unstable();
+        pids.dedup();
         for pid in &pids {
             self.policy.set_route(*pid, flow, to).map_err(win)?;
         }
         // Закрепление поменяли мы — перечитать у Windows, а не верить себе.
+        let mut confirmed = true;
         for pid in &pids {
             let now = self.policy.route(*pid, flow);
+            confirmed &= now.as_deref() == to;
             self.routes.insert((*pid, flow), now.clone());
-            for h in &mut self.devices {
+            for h in self.devices.iter_mut().filter(|h| h.info.flow == flow) {
                 for s in h.sessions.iter_mut().filter(|s| s.raw.pid == *pid) {
                     s.raw.pinned = now.clone();
                 }
             }
         }
-        Ok(())
+        if confirmed { Ok(()) } else { Err(AudioError::Windows("route readback mismatch".into())) }
     }
 
     pub fn set_muted(&self, target: &Target, muted: bool) -> Result<(), AudioError> {

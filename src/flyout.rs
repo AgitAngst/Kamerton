@@ -804,7 +804,7 @@ pub struct FlyoutView {
     drag: Option<DragState>,
     /// Раскрытие строки программы (подпись «→ устройство»): прогресс 0..1 по ключу.
     expand_progress: HashMap<String, f32>,
-    expand_hover: Option<String>,
+    route_notice: Option<(Instant, String)>,
     body_scroll: ScrollHandle,
     page_scroll: ScrollHandle,
     mixer_scroll: ScrollHandle,
@@ -902,7 +902,7 @@ impl FlyoutView {
             mixer_measure: Rc::new(RefCell::new([0.0, 0.0])),
             drag: None,
             expand_progress: HashMap::new(),
-            expand_hover: None,
+            route_notice: None,
             body_scroll: ScrollHandle::new(),
             page_scroll: ScrollHandle::new(),
             mixer_scroll: ScrollHandle::new(),
@@ -1108,6 +1108,7 @@ impl FlyoutView {
         self.open_menu = None;
         self.open_dropdown = None;
         self.drag = None;
+        self.route_notice = None;
         self.reveal = false;
         self.root_focus_done = false;
         self.shared.close.store(false, Ordering::SeqCst);
@@ -1794,22 +1795,31 @@ impl FlyoutView {
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(drag) = &mut self.drag {
             drag.pos = event.position;
-            if event.pressed_button != Some(MouseButton::Left) {
+            // GPUI захватывает мышь до WM_LBUTTONUP. Служебное движение без
+            // флага кнопки во время захвата не должно прерывать перенос.
+            if event.pressed_button != Some(MouseButton::Left) && !sys::has_mouse_capture(self.hwnd) {
+                if std::env::var_os("KAMERTON_TRACE").is_some() {
+                    eprintln!("trace: drag cancelled at {:?}", event.position);
+                }
                 // Кнопку отпустили вне окна (мыши нет): перенос ОТМЕНЯЕТСЯ, а не завершается
                 // по точке повторного входа в окно (кейс C-04: drop мимо = отмена).
                 self.drag = None;
-                cx.notify();
-            } else {
-                cx.notify();
             }
+            cx.notify();
+        }
+    }
+
+    fn cancel_outside(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.drag.take().is_some() {
+            cx.notify();
         }
     }
 
     /// Завершить перетаскивание в точке `pos`: перенос на устройство под курсором, если оно подходит.
     fn finish_drag_at(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(drag) = self.drag.take() else { return };
-        let bounds = self.target_bounds.borrow();
-        if let Some(to) = drag_target_at(&bounds, drag.app.flow, &drag.app.key.device, pos) {
+        let target = drag_target_at(&self.target_bounds.borrow(), drag.app.flow, &drag.app.key.device, pos);
+        if let Some(to) = target {
             if std::env::var_os("KAMERTON_DEMO_MIXER").is_some() {
                 if std::env::var_os("KAMERTON_TRACE").is_some() {
                     eprintln!("trace: demo drop {} -> {to}", drag.app.key.exe);
@@ -1821,19 +1831,35 @@ impl FlyoutView {
         cx.notify();
     }
 
-    fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if event.button == MouseButton::Left {
-            if !self.dragging_sliders.is_empty() {
-                self.dragging_sliders.clear();
-                sys::beep();
-            }
+    fn capture_drop(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left && self.drag.is_some() {
+            cx.stop_propagation();
             self.finish_drag_at(event.position, cx);
         }
     }
 
-    fn move_app(&self, key: AppKey, to: Option<String>) {
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left && !self.dragging_sliders.is_empty() {
+            self.dragging_sliders.clear();
+            sys::beep();
+        }
+    }
+
+    fn move_app(&mut self, key: AppKey, to: Option<String>) {
         let exe = key.exe.clone();
-        if self.control.move_app(key, to.clone()).is_ok() && !exe.starts_with("pid:") {
+        if let Err(err) = self.control.move_app(key, to.clone()) {
+            eprintln!("route: {err}");
+            self.route_notice = Some((Instant::now(), T::RouteFailed.get().into()));
+            return;
+        }
+        let name = self
+            .all
+            .devices
+            .iter()
+            .find(|d| Some(&d.id) == to.as_ref())
+            .map_or_else(|| T::AsSystem.get().to_owned(), |d| route_label(&d.name, &self.all.devices, d.flow));
+        self.route_notice = Some((Instant::now(), format!("{}: {name}", T::RouteSaved.get())));
+        if !exe.starts_with("pid:") {
             let mut st = self.shared.settings.lock().unwrap();
             match to {
                 Some(dev) => {
@@ -2248,17 +2274,7 @@ impl FlyoutView {
             if expandable {
                 let mut c = palette.weak;
                 c.a *= 1.0 - eased;
-                sub_div = sub_div.text_color(c).on_hover(cx.listener({
-                    let key2 = key.clone();
-                    move |this, hovered: &bool, _w, cx| {
-                        if *hovered {
-                            this.expand_hover = Some(key2.clone());
-                        } else if this.expand_hover.as_deref() == Some(key2.as_str()) {
-                            this.expand_hover = None;
-                        }
-                        cx.notify();
-                    }
-                }));
+                sub_div = sub_div.text_color(c);
             } else {
                 sub_div = sub_div.text_color(palette.weak);
             }
@@ -2296,11 +2312,20 @@ impl FlyoutView {
             .child(name_col);
         if can_drag {
             let drag_app = DragApp { key: a.key.clone(), name: name.clone(), flow };
-            handle = handle.cursor(CursorStyle::OpenHand).on_mouse_down(
+            let available = snapshot.devices.iter().any(|d| d.flow == flow && d.id != a.key.device);
+            handle = handle.when(available, |el| el.cursor(CursorStyle::OpenHand)).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
                     cx.stop_propagation();
-                    this.drag = Some(DragState { app: drag_app.clone(), pos: event.position });
+                    if available {
+                        if std::env::var_os("KAMERTON_TRACE").is_some() {
+                            eprintln!("trace: drag begin at {:?}", event.position);
+                        }
+                        this.route_notice = None;
+                        this.drag = Some(DragState { app: drag_app.clone(), pos: event.position });
+                    } else {
+                        this.route_notice = Some((Instant::now(), T::RouteMissing.get().into()));
+                    }
                     cx.notify();
                 }),
             );
@@ -2326,15 +2351,6 @@ impl FlyoutView {
             )
             .child(div().absolute().right(px(BUTTON + 8.0)).top(px(17.0)).child(self.number_div(palette, shown, quiet)))
             .child(div().absolute().right(px(0.0)).top(px(10.0)).child(mute));
-        if expandable {
-            let key_c = key.clone();
-            row = row.on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
-                if !*hovered && this.expand_hover.as_deref() == Some(key_c.as_str()) {
-                    this.expand_hover = None;
-                    cx.notify();
-                }
-            }));
-        }
         if !a.system {
             let app_key = a.key.clone();
             row = row.on_mouse_down(
@@ -3572,6 +3588,8 @@ impl FlyoutView {
             .flex_col()
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .capture_any_mouse_up(cx.listener(Self::capture_drop))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::cancel_outside))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_action(cx.listener(Self::focus_next))
             .on_action(cx.listener(Self::focus_prev))
@@ -3731,7 +3749,28 @@ impl FlyoutView {
         // те же координаты последнего кадра, по которым обрабатывается отпускание.
         let mut targets = self.target_bounds.borrow_mut();
         let bounds = targets.drain(..);
-        let Some(drag) = &self.drag else { return div().into_any_element() };
+        let Some(drag) = &self.drag else {
+            if let Some((start, text)) = &self.route_notice
+                && start.elapsed() < Duration::from_secs(3)
+            {
+                return div()
+                    .absolute()
+                    .bottom(px(8.0))
+                    .left(px(12.0))
+                    .right(px(12.0))
+                    .rounded(px(sizes::RADIUS_CONTROL))
+                    .bg(palette.raised)
+                    .border_1()
+                    .border_color(palette.border_strong)
+                    .p(px(8.0))
+                    .font(font_ui(13.0))
+                    .text_size(px(13.0))
+                    .text_color(palette.text)
+                    .child(div().truncate().child(text.clone()))
+                    .into_any_element();
+            }
+            return div().into_any_element();
+        };
         let pos = drag.pos;
         let flow = drag.app.flow;
         let own = &drag.app.key.device;
@@ -6297,11 +6336,7 @@ impl Render for FlyoutView {
                 None
             };
             for (key, prog) in self.expand_progress.iter_mut() {
-                let want = if forced || self.expand_hover.as_ref() == Some(key) || focused.as_ref() == Some(key) {
-                    1.0
-                } else {
-                    0.0
-                };
+                let want = if forced || focused.as_ref() == Some(key) { 1.0 } else { 0.0 };
                 let step = dt / 0.2;
                 *prog = if *prog < want { (*prog + step).min(want) } else { (*prog - step).max(want) };
             }
@@ -6342,6 +6377,8 @@ impl Render for FlyoutView {
             .overflow_hidden()
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .capture_any_mouse_up(cx.listener(Self::capture_drop))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::cancel_outside))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_action(cx.listener(Self::focus_next))
             .on_action(cx.listener(Self::focus_prev));

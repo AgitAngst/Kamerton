@@ -3,6 +3,15 @@
 All notable changes to Kamerton are documented here.
 Versions before 1.5.0 are on the GitHub Releases page (release notes of each tag).
 
+## 1.7.2 — 2026-12-22
+
+- Keep the flyout stationary when hovering over a route label. Show the full device name
+  in a tooltip and retain expanded details for keyboard navigation.
+- Handle drops before the controls inside the target device and keep dragging while the
+  left mouse button is held. Explain when no other compatible device is visible.
+- Check the assigned endpoint with Windows before saving the route. Report the result
+  in both mixer windows. Keep input and output session assignments separate.
+
 ## 1.7.1 — 2026-12-22
 
 - Restore drag-and-drop feedback in the tray flyout and standalone mixer. Drag an app

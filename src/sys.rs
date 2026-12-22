@@ -58,6 +58,11 @@ pub fn instance_suffix() -> String {
     }
 }
 
+pub fn has_mouse_capture(raw: isize) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+    unsafe { GetCapture() == hwnd(raw) }
+}
+
 /// Захватить «Kamerton уже запущен». `None` — уже запущен другой экземпляр. Дескриптор держать до выхода.
 pub fn single_instance() -> Option<HANDLE> {
     let suffix = instance_suffix();

@@ -3,6 +3,13 @@
 All notable changes to Kamerton are documented here.
 Versions before 1.5.0 are on the GitHub Releases page (release notes of each tag).
 
+## 1.7.5 — 2026-12-22
+
+- Outline the entire app row on hover in the tray and standalone mixers, including
+  the volume slider and mute button, without shifting controls or changing their hit areas.
+- Show the outline only when Windows routing is available and another visible device
+  of the same direction exists. Exclude system sounds and hide the outline during a drag.
+
 ## 1.7.4 — 2026-12-22
 
 - Show a translucent copy of the application's icon under the pointer in both mixers.

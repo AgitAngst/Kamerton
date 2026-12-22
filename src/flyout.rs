@@ -315,6 +315,17 @@ struct DragApp {
     unavailable: Option<T>,
 }
 
+/// Одинаковое условие для рамки, курсора и начала переноса. Снимок уже очищен от скрытых устройств.
+fn drag_unavailable(snapshot: &Snapshot, app: &AudioApp, flow: Flow) -> Option<T> {
+    if app.system || !snapshot.can_route {
+        Some(T::RouteUnavailable)
+    } else if !snapshot.devices.iter().any(|d| d.flow == flow && d.id != app.key.device) {
+        Some(T::RouteMissing)
+    } else {
+        None
+    }
+}
+
 /// Назначение Windows и фактическая сессия могут различаться до следующего воспроизведения.
 fn assigned_device<'a>(a: &AudioApp, devices: &'a [Device], flow: Flow) -> Option<&'a Device> {
     let id = a.pinned.as_ref()?;
@@ -2409,14 +2420,8 @@ impl FlyoutView {
 
         // Название заканчивается выше дорожки, значок — левее неё.
         name_col = name_col.h(px(26.0 + extra));
+        let unavailable = drag_unavailable(snapshot, a, flow);
         if !a.system {
-            let unavailable = if !snapshot.can_route {
-                Some(T::RouteUnavailable)
-            } else if !snapshot.devices.iter().any(|d| d.flow == flow && d.id != a.key.device) {
-                Some(T::RouteMissing)
-            } else {
-                None
-            };
             let drag_app = DragApp { key: a.key.clone(), name: name.clone(), image, flow, unavailable };
             let handle = |el: anvil_gpui::gpui::Div| {
                 let app = drag_app.clone();
@@ -2454,6 +2459,19 @@ impl FlyoutView {
                 let mut c = palette.hover;
                 c.a *= eased;
                 this.bg(c)
+            })
+            // Рамка на отдельном слое за содержимым не меняет размеры и области нажатия.
+            .when(unavailable.is_none() && self.drag.is_none() && self.route_details.is_none(), |row| {
+                row.group("movable-app").child(
+                    div()
+                        .absolute()
+                        .top(px(0.))
+                        .bottom(px(0.))
+                        .left(px(-6.))
+                        .right(px(-6.))
+                        .rounded(px(sizes::RADIUS_CONTROL))
+                        .group_hover("movable-app", |s| s.border_1().border_color(palette.accent)),
+                )
             })
             .child(handle)
             .child(
@@ -6738,6 +6756,24 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn hover_requires_a_routable_app_and_another_visible_device_of_the_same_flow() {
+        let mut s = Snapshot { can_route: true, devices: vec![dev("a", true, 1)] };
+        let mut app = s.devices[0].apps[0].clone();
+        assert!(matches!(drag_unavailable(&s, &app, Flow::Render), Some(T::RouteMissing)));
+        let mut mic = dev("mic", false, 0);
+        mic.flow = Flow::Capture;
+        s.devices.push(mic);
+        assert!(drag_unavailable(&s, &app, Flow::Render).is_some());
+        s.devices.push(dev("b", false, 0));
+        assert!(drag_unavailable(&s, &app, Flow::Render).is_none());
+        s.can_route = false;
+        assert!(drag_unavailable(&s, &app, Flow::Render).is_some());
+        s.can_route = true;
+        app.system = true;
+        assert!(drag_unavailable(&s, &app, Flow::Render).is_some());
     }
 
     #[test]
